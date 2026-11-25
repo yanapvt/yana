@@ -65,7 +65,7 @@ router.post(['/itinerary/:shareToken/state', '/itinerary/:shareToken/edit'], ass
     values: {}, missingFields: [], actions: [pendingChange || req.body.command ? 'edit_itinerary' : 'select_day'],
     correlationId: workspace.tripId!, expectedRevision: req.body.expectedRevision, text: '' }, workspace.currentVersion);
   const processAction = <T>(eventType: 'ui_selection' | 'ui_action', payload: Record<string, unknown>,
-    handle: (event: CanonicalConversationEvent) => Promise<T>) =>
+    handle: (event: CanonicalConversationEvent, semanticPlan?: import('../orchestration/Orchestrator.js').OrchestrationResult) => Promise<T>) =>
     getCanonicalMessageProcessor().process(createWebsiteConversationEvent({
       sourceEventId: createHash('sha256').update(JSON.stringify({
         token, csrf: req.body?._csrf, eventType, expectedRevision: workspace.currentVersion, payload,
@@ -83,16 +83,9 @@ router.post(['/itinerary/:shareToken/state', '/itinerary/:shareToken/edit'], ass
       if (!pendingChange || pendingChange.length > 500) {
         res.status(400).json({ error: 'Describe the itinerary change in 500 characters or fewer.' }); return;
       }
-      await processAction('ui_action', { action: 'edit_itinerary', pendingChange }, async (event) => {
+      await processAction('ui_action', { action: 'edit_itinerary', pendingChange }, async (_event, semanticPlan) => {
       let clarification = 'Specify the day, morning/afternoon/evening/hotel/transport, and replacement text.';
-      try {
-        const inboundMessage: InboundMessage = { messageId: event.sourceEventId, from: event.userId,
-          to: 'website:itinerary', timestamp: event.occurredAt, type: 'text', inputType: 'text',
-          content: { type: 'text', body: pendingChange } };
-        const plan = await getConversationControlPlane().interpret({ event, inboundMessage,
-          text: pendingChange, correlationId: event.correlationId, profileComplete: true });
-        clarification = plan.interpretation?.question ?? plan.interpretation?.responseText ?? clarification;
-      } catch { /* Keep the validated workflow and ask a deterministic clarification. */ }
+      clarification = semanticPlan?.interpretation?.question ?? semanticPlan?.interpretation?.responseText ?? clarification;
       res.status(400).json({ error: clarification });
       });
       return;

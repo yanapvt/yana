@@ -26,7 +26,10 @@ export class LLMDecisionInterpreter implements LLMInterpreter {
   async interpret(prompt: string, context: OrchestrationContext): Promise<LLMInterpretation> {
     const decision = await getLLMService().decide({
       ...modelContext(context),
-      availableSchemas: [...ALLOWED_SCHEMAS],
+      // A schema is an execution contract. The model may still identify a
+      // service by intent; we only expose the currently relevant contract.
+      availableSchemas: context.activeSession?.activeSchema
+        ? [context.activeSession.activeSchema, 'general_inquiry'] : ['general_inquiry'],
     }, prompt);
 
     try { return validateAndMapDecision(decision, context.activeSession?.flow); }

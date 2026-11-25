@@ -1,10 +1,9 @@
 import { defineConfig } from 'vitest/config';
 import 'dotenv/config';
+import { integrationSafetyErrors } from './scripts/integration-safety.js';
 
-if (!/_test$/i.test(process.env.POSTGRES_DB || '') ||
-    !/^\d+$/.test(process.env.REDIS_DB || '') || Number(process.env.REDIS_DB) < 1) {
-  throw new Error('Integration tests require a PostgreSQL database ending in _test and Redis database >= 1.');
-}
+const safetyErrors = integrationSafetyErrors(process.env);
+if (safetyErrors.length) throw new Error(`Unsafe integration target: ${safetyErrors.join('; ')}`);
 
 export default defineConfig({
   test: {

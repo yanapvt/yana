@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { pool } from '../db/connection.js';
 import { createInboundConversationEvent } from '../orchestration/CanonicalConversationEvent.js';
 import { ActiveConversationStateLoader } from '../orchestration/ActiveConversationStateLoader.js';
@@ -8,8 +8,8 @@ import { DecisionEngine } from '../orchestration/DecisionEngine.js';
 import { ConversationControlPlane, initConversationControlPlane } from '../orchestration/ConversationControlPlane.js';
 import { ConversationContinuationService } from '../services/ConversationContinuationService.js';
 import { processNormalizedInboundMessage } from '../services/ConversationMessageService.js';
-import { initProfileGate, ProfileGate } from '../services/ProfileGate.js';
-import { initProfileService, ProfileService } from '../services/ProfileService.js';
+import { initProfileGate, ProfileGate } from '../services/profileGate.js';
+import { initProfileService, ProfileService } from '../services/profileService.js';
 import { ExcursionSearchSessionService } from '../services/excursionSearchSessionService.js';
 import { HotelSearchSessionService } from '../services/hotelSearchSessionService.js';
 import { ItinerarySessionService } from '../services/itinerarySessionService.js';
@@ -26,6 +26,8 @@ const traveller = `whatsapp:${phone}`;
 const cacheKey = `journey:conversation:${createHash('sha256').update(traveller).digest('hex')}`;
 const cache = new StateStore();
 const events = new PostgresJourneyEventCheckpointRepository();
+const fixtureProfile = { userId: traveller, form: { preferredName: 'Test Traveller' },
+  createdAt: new Date(), updatedAt: new Date() } as unknown as Awaited<ReturnType<ProfileService['getProfile']>>;
 
 function inbound(sourceEventId: string, text: string) {
   const event = createInboundConversationEvent(normalizeInboundMessage({
@@ -63,7 +65,13 @@ beforeEach(async () => {
   await clearFixture();
   await pool.query('INSERT INTO users(phone_number,phone_hash) VALUES($1,$2)',
     [phone, 'phase8-continuation-fixture']);
+  // Every case exercises post-profile conversation behavior. Individual cases
+  // may replace these dependencies, but must not depend on a prior case's
+  // singleton setup surviving its cleanup.
+  initProfileService({ getProfile: async () => fixtureProfile } as ProfileService);
+  initProfileGate({ check: async () => ({ complete: true }) } as ProfileGate);
 });
+afterEach(() => { initConversationControlPlane(); initProfileGate(); initProfileService(); });
 afterAll(async () => { await clearFixture(); await cache.disconnect(); await pool.end(); });
 
 describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
@@ -204,7 +212,7 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
     } finally { initConversationControlPlane(); initProfileGate(); initProfileService(); }
   });
 
-  it('binds memory facts and companion names to their actual subjects and beneficiaries', async () => {
+  it('keeps ordinary facts and companion names out of durable traveller memory', async () => {
     const continuation = new ConversationContinuationService(new PostgresConversationContinuationRepository(), cache);
     const profile = { userId: traveller, form: { preferredName: 'Test Traveller' },
       createdAt: new Date(), updatedAt: new Date() } as unknown as Awaited<ReturnType<ProfileService['getProfile']>>;
@@ -241,20 +249,16 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
       for (const id of ['SM-phase8-daughter-beneficiary', 'SM-phase8-son-preference', 'SM-phase8-mother-destination'])
         expect((await rows(id)).rows).toHaveLength(0);
       await send('SM-phase8-two-names', 'I am called Sarah; my wife is called Maria');
-      expect((await rows('SM-phase8-two-names')).rows).toMatchObject([
-        { memory_key: 'companion_name', memory_value: 'Maria' },
-      ]);
+      expect((await rows('SM-phase8-two-names')).rows).toHaveLength(0);
       await send('SM-phase8-mixed-preferences', 'My wife prefers vegetarian food and I prefer vegan food');
-      expect((await rows('SM-phase8-mixed-preferences')).rows).toMatchObject([
-        { memory_key: 'preference', memory_value: 'vegan' },
-      ]);
+      expect((await rows('SM-phase8-mixed-preferences')).rows).toHaveLength(0);
       for (const [id, body, key, value] of [
         ['SM-phase8-first-person-location', 'I am currently in Colombo', 'current_location', 'Colombo'],
         ['SM-phase8-first-person-destination', 'I am travelling to Galle', 'trip_destination', 'Galle'],
         ['SM-phase8-first-person-preference', 'I prefer quiet hotels', 'preference', 'quiet'],
       ]) {
         await send(id, body);
-        expect((await rows(id)).rows).toMatchObject([{ memory_key: key, memory_value: value }]);
+        expect((await rows(id)).rows).toHaveLength(0);
       }
       expect(await cache.getJson(cacheKey)).not.toBeNull();
       await cache.deleteKey(cacheKey);
@@ -263,8 +267,7 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
       expect(await cache.getJson(cacheKey)).not.toBeNull();
       expect((await new PostgresTravellerMemoryRepository().findForContext(traveller, ['trip:current']))
         .filter((fact) => fact.status === 'proposed').map((fact) => `${fact.key}:${fact.value}`))
-        .toEqual(expect.arrayContaining(['companion_name:Maria', 'current_location:Colombo',
-          'trip_destination:Galle', 'preference:quiet']));
+        .toEqual([]);
     } finally { initConversationControlPlane(); initProfileGate(); initProfileService(); }
   });
 
@@ -304,7 +307,7 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
     } finally { initConversationControlPlane(); initProfileGate(); initProfileService(); }
   });
 
-  it('attributes location, destination and preferences to the traveller rather than companions', async () => {
+  it('does not turn conversational location, destination or preference proposals into durable memories', async () => {
     const continuation = new ConversationContinuationService(new PostgresConversationContinuationRepository(), cache);
     const profile = { userId: traveller, form: { preferredName: 'Test Traveller' },
       createdAt: new Date(), updatedAt: new Date() } as unknown as Awaited<ReturnType<ProfileService['getProfile']>>;
@@ -339,20 +342,12 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
       await send('SM-own-current-place', 'I am currently in Colombo');
       await send('SM-own-destination', 'I am travelling to Galle');
       await send('SM-own-preference', 'I prefer vegetarian food');
-      expect((await rows('SM-own-current-place')).rows).toMatchObject([
-        { memory_key: 'current_location', memory_value: 'Colombo' },
-      ]);
-      expect((await rows('SM-own-destination')).rows).toMatchObject([
-        { memory_key: 'trip_destination', memory_value: 'Galle' },
-      ]);
-      expect((await rows('SM-own-preference')).rows).toMatchObject([
-        { memory_key: 'preference', memory_value: 'vegetarian' },
-      ]);
+      for (const id of ['SM-own-current-place','SM-own-destination','SM-own-preference'])
+        expect((await rows(id)).rows).toHaveLength(0);
       await cache.deleteKey(cacheKey);
       expect((await new PostgresTravellerMemoryRepository().findForContext(traveller, ['trip:current']))
         .filter((fact) => fact.status === 'proposed').map((fact) => `${fact.key}:${fact.value}`))
-        .toEqual(expect.arrayContaining(['current_location:Colombo', 'trip_destination:Galle',
-          'preference:vegetarian']));
+        .toEqual([]);
       await send('SM-own-location-update', 'Set my current location to Kandy');
       await send('SM-own-destination-update', 'Change my destination to Ella');
       await send('SM-own-preference-update', 'Set my preference to vegan');
@@ -360,12 +355,11 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
         ['SM-own-location-update', 'current_location', 'Kandy'],
         ['SM-own-destination-update', 'trip_destination', 'Ella'],
         ['SM-own-preference-update', 'preference', 'vegan'],
-      ]) expect((await rows(id)).rows).toMatchObject([{ memory_key: key, memory_value: value }]);
+      ]) expect((await rows(id)).rows).toHaveLength(0);
       await cache.deleteKey(cacheKey);
       expect((await new PostgresTravellerMemoryRepository().findForContext(traveller, ['trip:current']))
         .filter((fact) => fact.status === 'proposed').map((fact) => `${fact.key}:${fact.value}`))
-        .toEqual(expect.arrayContaining(['current_location:Kandy', 'trip_destination:Ella',
-          'preference:vegan']));
+        .toEqual([]);
     } finally { initConversationControlPlane(); initProfileGate(); initProfileService(); }
   });
   it('keeps a pending guest question authoritative when a model calls Galle an area correction', async () => {
@@ -415,7 +409,7 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
     } finally { initConversationControlPlane(); initProfileGate(); initProfileService(); }
   });
 
-  it('does not attribute a companion preference to the traveller or lose first-person memory after Redis loss', async () => {
+  it('does not create or confirm inferred memories even after Redis loss or unbound consent', async () => {
     const continuation = new ConversationContinuationService(new PostgresConversationContinuationRepository(), cache);
     const hotel = new HotelSearchSessionService(cache);
     const profile = { userId: traveller, form: { preferredName: 'Test Traveller' },
@@ -445,15 +439,13 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
       expect((await cache.getJson<{ criteria: Record<string, unknown> }>(`hotel-search:${traveller}`))?.criteria)
         .toMatchObject({ location: 'Colombo' });
       await send('SM-phase8-own-preference', 'I prefer vegetarian food');
-      expect((await rows('SM-phase8-own-preference')).rows).toMatchObject([
-        { memory_value: 'vegetarian', status: 'proposed' },
-      ]);
-      expect((await send('SM-phase8-own-preference-consent', 'remember it')).reply).toContain('I’ll remember');
+      expect((await rows('SM-phase8-own-preference')).rows).toHaveLength(0);
+      await send('SM-phase8-own-preference-consent', 'remember it');
       await cache.deleteKey(`hotel-search:${traveller}`);
       expect((await hotel.get(traveller))?.criteria).toMatchObject({ location: 'Colombo' });
       expect((await new PostgresTravellerMemoryRepository().findForContext(traveller))
         .some((fact) => fact.key === 'preference' && fact.value === 'vegetarian' && fact.status === 'confirmed'))
-        .toBe(true);
+        .toBe(false);
     } finally { initConversationControlPlane(); initProfileGate(); initProfileService(); }
   });
 
@@ -870,7 +862,7 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
     }
   });
 
-  it('returns the backend restaurant-location confirmation without a conflicting model question', async () => {
+  it('transfers validated restaurant location centrally without the retired confirmation state', async () => {
     const continuation = new ConversationContinuationService(new PostgresConversationContinuationRepository(), cache);
     const hotel = new HotelSearchSessionService(cache);
     const restaurant = new RestaurantSearchSessionService(cache);
@@ -890,9 +882,10 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
         MessageSid: 'SM-priority2-restaurant-switch', From: traveller,
         To: 'whatsapp:+15550000000', Body: "Let's look at restaurants instead.",
       }), 'corr-priority2-restaurant-switch');
-      expect(reply.reply).toBe('Would you like me to use Kandy for the restaurant search, or should I look somewhere else?');
+      expect(reply.reply).toBe('Which dining area would you prefer?');
       expect((await hotel.getAuthoritative(traveller))?.lifecycleStatus).toBe('paused');
-      expect((await restaurant.getAuthoritative(traveller))?.pendingLocationConfirmation).toBe('Kandy');
+      expect((await restaurant.getAuthoritative(traveller))?.pendingLocationConfirmation).toBeUndefined();
+      expect((await restaurant.getAuthoritative(traveller))).toMatchObject({lifecycleStatus:'active',criteria:{location:'Kandy'}});
     } finally { initConversationControlPlane(); initProfileGate(); initProfileService(); }
   });
 
@@ -993,10 +986,13 @@ describe('Phase 8 continuation against isolated PostgreSQL and Redis', () => {
       expect(await cached()).toMatchObject({ location: 'Kandy', guests: 4 });
       await send('SM-phase8-global-hotel-shortcut', 'Pool please');
       expect(await persisted()).toMatchObject({ location: 'Kandy', guests: 4,
-        additionalPreferences: 'Pool please' });
+        additionalPreferences: 'Pool' });
       await cache.deleteKey(`hotel-search:${traveller}`);
       expect((await hotel.get(traveller))?.criteria).toMatchObject({ location: 'Kandy', guests: 4,
-        additionalPreferences: 'Pool please' });
+        additionalPreferences: 'Pool' });
+      const history = await pool.query(`SELECT m.content->>'text' AS text FROM messages m
+        JOIN users u ON u.user_id=m.user_id WHERE u.phone_number=$1 AND m.role='user'`,[phone]);
+      expect(history.rows.map(row=>row.text)).toContain('Pool please');
     } finally { initConversationControlPlane(); initProfileGate(); initProfileService(); }
   });
 

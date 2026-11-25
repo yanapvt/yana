@@ -140,6 +140,8 @@ export interface LLMInterpretation {
 }
 
 export interface OrchestrationDecision {
+  /** CORE-approved restoration of an existing authoritative workflow. */
+  transitionMode?: 'resume';
   action: OrchestrationActionType;
   intent: OrchestrationIntent;
   targetFlow: OrchestrationFlow;
@@ -204,7 +206,10 @@ export class Orchestrator {
 
     let prompt: string | undefined;
     let interpretation: LLMInterpretation | undefined;
-    if (analysis.shouldUseLLM && this.llmInterpreter) {
+    // The analyzer supplies deterministic evidence for CORE validation, not a
+    // permission to bypass semantic interpretation. Every normalized textual
+    // or UI turn reaches the one primary interpreter when it is configured.
+    if (this.llmInterpreter) {
       prompt = this.promptService.buildInterpreterPrompt(context, analysis);
       interpretation = await this.llmInterpreter.interpret(prompt, context);
     }

@@ -38,6 +38,8 @@ export interface ContextPackage {
   pendingTransaction?: { workflowId?: string; flow: string; stage: string; confirmed: false };
   eventType?: string;
   messageType?: string;
+  /** Validated UI/form representation, never a raw provider webhook. */
+  uiEvent?: Record<string, unknown>;
   historyStatus?: 'available' | 'empty' | 'unavailable';
   itinerary?: { days: Array<{ day: number; date: string; location: string; morning: string; afternoon: string; evening: string }> };
   verifiedResults?: { source: string; retrievedAt: string; items: Array<{ resultId: string; position: number; name: string; rating?: number }> };

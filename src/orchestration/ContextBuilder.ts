@@ -145,6 +145,8 @@ export function modelContext(context: OrchestrationContext): ContextPackage {
     requestId: context.message.messageId,
     eventType: String(context.metadata.eventType ?? context.metadata.inboundType ?? 'message'),
     messageType: context.message.inputType,
+    uiEvent: context.metadata.uiEvent && typeof context.metadata.uiEvent === 'object'
+      ? structuredClone(context.metadata.uiEvent as Record<string, unknown>) : undefined,
     channel: String(context.metadata.channel ?? context.metadata.provider ?? 'whatsapp'),
     sessionId: typeof context.metadata.sessionId === 'string' ? context.metadata.sessionId : undefined,
     conversationId: typeof context.metadata.conversationId === 'string' ? context.metadata.conversationId : undefined,
@@ -183,16 +185,11 @@ export function modelContext(context: OrchestrationContext): ContextPackage {
     pendingTransaction: session && /^(booking_form|booking_provider_pending|provider_pending|reservation_pending|awaiting_booking)$/.test(session.state ?? '')
       ? { workflowId: session.id, flow: session.flow, stage: session.state!, confirmed: false }
       : undefined,
-    pausedTasks: context.pausedSessions?.slice(0, 4).map((paused) => ({
-      currentIntent: paused.flow, activeSchema: paused.activeSchema, revision: paused.revision,
-      lifecycleStatus: paused.lifecycleStatus ?? 'paused', state: paused.state,
-      updatedAt: paused.updatedAt, collectedFields: validateCriteria(paused.flow, paused.collectedFields, false),
-      missingFields: paused.missingFields,
-      pendingDecisions: paused.pendingDecisions,
-    })),
-    itinerary: session?.itinerary ? { days: session.itinerary.days.slice(0, 14).map((day) => ({ day: day.day, date: day.date, location: day.location, morning: day.morning.slice(0, 250), afternoon: day.afternoon.slice(0, 250), evening: day.evening.slice(0, 250) })) } : undefined,
+    // Paused workflows and full itinerary bodies remain in CORE. They are
+    // fetched only by a relevant workflow executor rather than injected into
+    // every semantic request.
     verifiedResults: session?.verifiedResults,
-    availableSchemas: Object.values(WORKFLOW_DEFINITIONS).map((definition) => definition.schema),
+    availableSchemas: definition ? [definition.schema] : ['general_inquiry'],
   };
   while (JSON.stringify(result).length > 24000 && result.conversationHistory?.length) result.conversationHistory.shift();
   while (JSON.stringify(result).length > 24000 && result.itinerary?.days.length) result.itinerary.days.pop();

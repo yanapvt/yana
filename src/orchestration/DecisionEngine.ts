@@ -26,6 +26,27 @@ export class DecisionEngine {
       return { action: 'require_profile', intent: model.intent, targetFlow: 'profile', confidence: model.confidence,
         entities: {}, missingFields: [], reason: 'Profile-first gate required before interpreting workflow proposals.' };
     }
+    // Named resume is not a fresh service switch. Require an agreeing semantic
+    // interpretation and an explicit restoration cue, then bind the saved
+    // workflow before location transfer or pending-field reconciliation.
+    const resumeFlow = model ? resolveTargetFlow(model.intent) : 'none';
+    const resumeCue = /\b(?:resume|continue|return to|go back to|get back to)\b/i.test(input.context.message.text);
+    if (model && resumeCue && !isInformationalRequest(input.context.message.text) &&
+        !model.clarificationRequired && model.confidence >= env.llm.confidenceThreshold &&
+        resumeFlow !== 'none' && resumeFlow !== 'profile' &&
+        (new RegExp(resumeFlow === 'excursion' ? '\\b(?:excursions?|activities)\\b' : resumeFlow === 'logistics' ? '\\b(?:transport|logistics)\\b' : `\\b${resumeFlow}s?\\b`, 'i').test(input.context.message.text) ||
+          model.taskTransition === 'resume' && input.context.activeSession?.flow === resumeFlow)) {
+      const saved = [input.context.activeSession, ...(input.context.pausedSessions ?? [])]
+        .find(session => session?.flow === resumeFlow);
+      if (!saved) return { action:'ask_clarifying_question', intent:model.intent, targetFlow:resumeFlow,
+        confidence:model.confidence, entities:{}, missingFields:[], reason:'No saved workflow is available to resume.' };
+      const entities = validateCriteria(resumeFlow, supportedWorkflowFields(resumeFlow, model.entities,
+        input.context.message.text, {existingFields:saved.collectedFields,restoringWorkflow:true}), false);
+      return {action:'switch_flow', transitionMode:'resume', intent:model.intent,targetFlow:resumeFlow,
+        confidence:model.confidence,entities,missingFields:saved.missingFields,
+        sessionPatch:{...saved,collectedFields:{...saved.collectedFields,...entities}},
+        reason:'Resume the explicitly selected authoritative workflow without executing a provider.'};
+    }
     if (input.context.pendingQuestion && input.analysis.role !== 'answer_to_current_question') {
       const current = input.context.activeSession;
       if (current && model?.role === 'change_existing_criteria' &&
@@ -245,8 +266,13 @@ export class DecisionEngine {
         confidence: model.confidence, entities, missingFields: sessionPatch?.missingFields ?? [],
         sessionPatch, reason: 'Save a preference before starting discovery.' };
     }
-    if (model?.clarificationRequired || model?.suggestedAction === 'handoff' || model?.suggestedAction === 'clarify' ||
-        (model && model.confidence < env.llm.confidenceThreshold)) {
+    // Commands are deterministic, validated against the active result state,
+    // and still pass through the executor allowlist below.  A low-confidence
+    // conversational model reply must not erase a canonical "next", details,
+    // or selection command before that boundary is reached.
+    if (input.analysis.role !== 'command' &&
+        (model?.clarificationRequired || model?.suggestedAction === 'handoff' || model?.suggestedAction === 'clarify' ||
+        (model && model.confidence < env.llm.confidenceThreshold))) {
       return {
         action: model.suggestedAction === 'handoff' && model.confidence >= env.llm.confidenceThreshold ? 'handoff' : 'ask_clarifying_question',
         intent: model.intent, targetFlow: input.context.activeSession?.flow ?? 'none',
@@ -305,6 +331,19 @@ export class DecisionEngine {
       ? { ...Object.fromEntries(Object.entries(modelEntities).filter(([field]) => !canonicalField(targetFlow, field))),
           ...supportedModelFields, ...groundedResultReference }
       : { ...input.analysis.entities };
+    // A validated cross-service transition may carry the currently accepted
+    // place into a place-based discovery draft.  It is workflow context, not
+    // a new traveller preference, and an explicit value in this turn always
+    // takes precedence.  Only the shared location/destination semantic is
+    // transferable; dates, guests, and service-specific criteria are not.
+    if (input.context.activeSession && targetFlow !== 'none' && targetFlow !== input.context.activeSession.flow &&
+        (targetFlow === 'restaurant' || targetFlow === 'excursion' || targetFlow === 'hotel')) {
+      const targetPlace = targetFlow === 'excursion' ? 'destination' : 'location';
+      const currentPlace = input.context.activeSession.collectedFields.location ?? input.context.activeSession.collectedFields.destination;
+      if (entities[targetPlace] === undefined && typeof currentPlace === 'string' && currentPlace.trim()) {
+        entities[targetPlace] = currentPlace;
+      }
+    }
     if (model?.entities.additionalPreferences && entities.additionalPreferences === undefined &&
         input.context.activeSession?.flow === targetFlow && input.analysis.role === 'extra_preference' &&
         model.role === 'change_existing_criteria' && !/[?]/.test(input.context.message.text)) {
@@ -487,18 +526,15 @@ export class DecisionEngine {
       }
     }
 
+    // Search remains an operational proposal, not an inference from a field
+    // alone. The validated model proposal is the only route into this stage;
+    // field collection still returns continue_flow while requirements are
+    // incomplete.
     const requestedStage: WorkflowActionStage = model?.proposedAction?.name === 'open_form' ? 'booking'
-      : model?.proposedAction?.name === 'search' ||
-          (!model?.proposedAction && (model?.suggestedAction === 'execute_tool' ||
-            model?.suggestedAction === 'ask_missing')) ? 'provider_search' : 'discovery';
+      : (model?.proposedAction?.name === 'search' ||
+          (!model?.proposedAction && model?.suggestedAction === 'execute_tool'))
+        ? 'provider_search' : 'discovery';
     const actionRequested = requestedStage !== 'discovery';
-    if (model && !actionRequested && !current && model.taskTransition !== 'switch') {
-      return { action: 'answer_general_question', intent: signal.intent,
-        targetFlow: proposedQuestion && model.confidence >= env.llm.confidenceThreshold &&
-          model.intent === signal.intent && questionOwner === targetFlow ? targetFlow : 'none',
-        confidence: model.confidence, entities: {}, missingFields: [],
-        reason: 'A service mention alone does not activate a workflow.' };
-    }
     const targetSession = current?.flow === targetFlow ? current
       : input.context.pausedSessions?.find((session) => session.flow === targetFlow);
     const requiredFields = model && (actionRequested || !targetSession)
@@ -517,6 +553,19 @@ export class DecisionEngine {
     }
     const patchedSession = buildPatchedSession(targetSession, targetFlow, entities, requiredFields);
     const missingFields = patchedSession?.missingFields ?? [];
+
+    if (model && !actionRequested && !current && model.taskTransition !== 'switch') {
+      if (targetFlow !== 'none' && Object.keys(entities).length > 0) {
+        return { action: 'continue_flow', intent: signal.intent, targetFlow,
+          confidence: model.confidence, entities, missingFields, sessionPatch: patchedSession,
+          reason: 'Create or update a discovery draft without executing a provider search.' };
+      }
+      return { action: 'answer_general_question', intent: signal.intent,
+        targetFlow: proposedQuestion && model.confidence >= env.llm.confidenceThreshold &&
+          model.intent === signal.intent && questionOwner === targetFlow ? targetFlow : 'none',
+        confidence: model.confidence, entities: {}, missingFields: [],
+        reason: 'A service mention alone does not activate a workflow.' };
+    }
 
     if (
       input.context.activeSession &&

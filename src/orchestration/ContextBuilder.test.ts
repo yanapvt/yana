@@ -115,7 +115,7 @@ describe('ContextBuilder', () => {
     expect(context.activeSession?.collectedFields).toEqual({ location: 'Colombo' });
   });
 
-  it('projects paused tasks and grounded result positions into bounded model context', () => {
+  it('keeps paused tasks in CORE while projecting only grounded active results to the model', () => {
     const inboundMessage: InboundMessage = {
       messageId: 'SM2', from: 'whatsapp:+15550000000', to: 'whatsapp:+14155238886',
       timestamp: new Date('2026-10-22T00:00:00.000Z'), type: 'text', inputType: 'text',
@@ -133,7 +133,7 @@ describe('ContextBuilder', () => {
     const projected = modelContext(context);
     expect(projected.verifiedResults?.items[1]).toEqual({ position: 2, name: 'Two' });
     expect(projected.sessionState?.pendingDecisions).toEqual({ locationConfirmation: 'Hikkaduwa' });
-    expect(projected.pausedTasks?.[0]).toMatchObject({ currentIntent: 'hotel', collectedFields: { location: 'Galle' } });
+    expect(projected.pausedTasks).toBeUndefined();
     expect(projected).toMatchObject({ channel: 'website_ui', eventType: 'ui_selection' });
   });
 

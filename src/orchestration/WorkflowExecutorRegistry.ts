@@ -32,8 +32,14 @@ export class WorkflowExecutorRegistry<TContext> {
   async execute(
     plan: OrchestrationResult,
     context: TContext,
-    options: { requireActiveFlow?: boolean } = {}
+    options: { requireActiveFlow?: boolean; allowLegacyContinuation?: boolean } = {}
   ): Promise<WorkflowExecutionResult> {
+    // Executors are a backend-operation boundary, not a conversational
+    // fallback. Only decisions that represent an already-authorised command
+    // or provider execution may reach a vertical implementation.
+    if (!isAuthorisedExecutionAction(plan.decision.action) && !options.allowLegacyContinuation) {
+      return { handled: false };
+    }
     const flow = plan.decision.targetFlow;
     if (flow === 'none' || flow === 'profile') return { handled: false };
     if (options.requireActiveFlow && plan.context.activeSession?.flow !== flow) {
@@ -48,4 +54,10 @@ export class WorkflowExecutorRegistry<TContext> {
   has(flow: ExecutableWorkflow): boolean {
     return this.executors.has(flow);
   }
+}
+
+/** DecisionEngine owns intent/clarification/continuation. The registry accepts
+ * only concrete operations after that decision has been validated. */
+function isAuthorisedExecutionAction(action: OrchestrationResult['decision']['action']): boolean {
+  return action === 'execute_search' || action === 'handle_command';
 }

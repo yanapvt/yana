@@ -66,7 +66,7 @@ export function travellerSupportsValue(message: string, value: unknown, field?: 
 
 export function supportedWorkflowFields(flow: OrchestrationFlow, proposed: Record<string, unknown>,
   message: string, context: { existingFields?: object; pendingField?: string;
-    confirmedLocation?: string } = {}): Record<string, unknown> {
+    confirmedLocation?: string; restoringWorkflow?: boolean } = {}): Record<string, unknown> {
   if (isInformationalRequest(message)) return {};
   const grounded: Record<string, unknown> = {};
   for (const [field, value] of Object.entries(proposed)) {
@@ -76,7 +76,13 @@ export function supportedWorkflowFields(flow: OrchestrationFlow, proposed: Recor
     const confirmingLocation = !context.pendingField && canonical === 'location' && typeof value === 'string' &&
       normalized(value) === normalized(context.confirmedLocation ?? '') &&
       normalized(message) === `yes ${normalized(value)}`;
-    const answeringPending = context.pendingField === canonical || confirmingLocation;
+    // Only a CORE-selected resume may replace its saved place with a place
+    // explicitly attached to this request. Never inherit the other workflow's
+    // place or treat an ungrounded model proposal as a mutation.
+    const resumeLocation = context.restoringWorkflow &&
+      (canonical === 'location' || canonical === 'destination') && typeof value === 'string' &&
+      new RegExp(`\\b(?:in|near|around|at|to)\\s+${escapePattern(value)}(?:[.!?]|$|\\s)`, 'i').test(message);
+    const answeringPending = context.pendingField === canonical || confirmingLocation || resumeLocation;
     const explicitChange = requestsCriteriaChange(message, canonical) ||
       requestsIndependentCriterion(message, canonical) ||
       (canonical === 'additionalPreferences' &&
@@ -133,6 +139,7 @@ function requestsNewCriterion(message: string, field: string, value: unknown): b
   if (field === 'location' || field === 'destination' || field === 'pickupLocation' || field === 'dropOffLocation') {
     if (typeof value !== 'string' ||
         !(/\b(?:find|search|show|recommend|look|book|reserve)\b/i.test(message) ||
+          /\b(?:want|would like|need)\s+(?:(?:a|some)\s+)?(?:hotel|hotels|stay|stays|restaurant|restaurants|dining|activity|activities|excursion|excursions|transport|transfer|taxi)\b/i.test(message) ||
           /\bwhat\s+(?:(?:activit(?:y|ies)|experiences?|things?)\s+)?(?:can|could|should)\s+(?:i|we)\s+(?:do|see|visit)\b/i.test(message))) return false;
     const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const relation = field === 'pickupLocation' ? 'from|at' : field === 'dropOffLocation' ? 'to|at' : 'in|near|around|at|to';

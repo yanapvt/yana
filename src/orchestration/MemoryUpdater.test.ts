@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MemoryUpdater } from './MemoryUpdater.js';
 import type { OrchestrationContext, OrchestrationDecision } from './Orchestrator.js';
 
@@ -55,5 +55,17 @@ describe('MemoryUpdater', () => {
     });
 
     expect(update.shouldPersist).toBe(false);
+  });
+
+  it('does not create durable traveller-memory candidates from ordinary conversation', async () => {
+    const repository = { saveCandidates: vi.fn(), findForContext: vi.fn(), confirmPending: vi.fn(), rejectPending: vi.fn(), forget: vi.fn() };
+    const updater = new MemoryUpdater(repository);
+    const outcome = await updater.persistContextMemories(context, {
+      shouldPersist: true,
+      memoryCandidates: [{ key: 'preference', value: 'beach hotels', scope: 'profile', confidence: 0.98, explicit: true }],
+      reason: 'Model proposed a preference.',
+    });
+    expect(outcome).toMatchObject({ status: 'durable', reason: expect.stringContaining('not durably persisted') });
+    expect(repository.saveCandidates).not.toHaveBeenCalled();
   });
 });

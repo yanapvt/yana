@@ -2,10 +2,17 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 import 'dotenv/config';
 import { fileURLToPath } from 'node:url';
+import { integrationSafetyErrors } from './integration-safety.js';
 
 const checkOnly = process.argv.includes('--check-only');
 const database = process.env.POSTGRES_INTEGRATION_DB?.trim();
 const redisDb = process.env.REDIS_INTEGRATION_DB?.trim();
+const targetEnv = { ...process.env, POSTGRES_DB: database, REDIS_DB: redisDb };
+const safetyErrors = integrationSafetyErrors(targetEnv);
+if (safetyErrors.length) {
+  console.error(JSON.stringify({ event: 'integration_test_unsafe_target', errors: safetyErrors }));
+  process.exit(1);
+}
 const prerequisites = {
   postgresTestDatabase: Boolean(database && /_test$/i.test(database)),
   redisTestDatabase: Boolean(redisDb && /^\d+$/.test(redisDb) && Number(redisDb) >= 1),
@@ -14,7 +21,7 @@ const prerequisites = {
 };
 const ready = Object.values(prerequisites).every(Boolean);
 console.log(JSON.stringify({ event: 'integration_test_prerequisites', ready, prerequisites }));
-if (checkOnly) process.exit(0);
+if (checkOnly) process.exit(ready ? 0 : 1);
 if (!ready) process.exit(1);
 
 const vitest = fileURLToPath(new URL('../node_modules/vitest/vitest.mjs', import.meta.url));

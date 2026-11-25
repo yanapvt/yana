@@ -26,6 +26,39 @@ function context(): OrchestrationContext {
 }
 
 describe('DecisionEngine', () => {
+  it.each([
+    ["Let's continue the excursion booking.", {destination:'Colombo',additionalPreferences:'Pool'}, 'Kandy'],
+    ["Let's continue the excursion booking in Galle.", {destination:'Galle',additionalPreferences:'Pool'}, 'Galle'],
+  ])('restores saved criteria and only admits explicitly grounded resume changes: %s', (text, entities, expected) => {
+    const current = context();
+    current.message.text = text as string;
+    current.pausedSessions = [{flow:'excursion',id:'saved-excursion',revision:4,
+      state:'paused',collectedFields:{destination:'Kandy',additionalPreferences:'quiet'},requiredFields:[],missingFields:[]}];
+    const result = new DecisionEngine().decide({context:current,
+      analysis:{role:'new_intent',intent:'excursion_search',targetFlow:'excursion',entities:{},confidence:.99,rawText:current.message.text,shouldUseLLM:true},
+      interpretation:{role:'new_intent',intent:'excursion_search',confidence:.99,taskTransition:'resume',entities:entities as Record<string,unknown>,suggestedAction:'execute_tool',proposedAction:{name:'search',arguments:{}}}});
+    expect(result.action).toBe('switch_flow');
+    expect(result.transitionMode).toBe('resume');
+    expect(result.sessionPatch).toMatchObject({id:'saved-excursion',revision:4,collectedFields:{destination:expected,additionalPreferences:'quiet'}});
+    expect(result.entities).not.toHaveProperty('additionalPreferences');
+  });
+  it('does not fabricate a saved workflow for an explicit resume', () => {
+    const current=context();current.message.text='Resume the excursion booking';
+    const result=new DecisionEngine().decide({context:current,
+      analysis:{role:'new_intent',intent:'excursion_search',targetFlow:'excursion',entities:{},confidence:.99,rawText:current.message.text,shouldUseLLM:true},
+      interpretation:{role:'new_intent',intent:'excursion_search',confidence:.99,taskTransition:'resume',entities:{}}});
+    expect(result.action).toBe('ask_clarifying_question');
+    expect(result.sessionPatch).toBeUndefined();
+  });
+  it('does not let a generic continuation select a historical workflow from a model hint', () => {
+    const current=context();current.message.text='Continue';
+    current.pausedSessions=[{flow:'excursion',state:'paused',collectedFields:{destination:'Kandy'},requiredFields:[],missingFields:[]}];
+    const result=new DecisionEngine().decide({context:current,
+      analysis:{role:'answer_to_current_question',intent:'restaurant_search',targetFlow:'restaurant',entities:{},confidence:.99,rawText:current.message.text,shouldUseLLM:true},
+      interpretation:{role:'new_intent',intent:'excursion_search',confidence:.99,taskTransition:'resume',entities:{}}});
+    expect(result.transitionMode).toBeUndefined();
+    expect(result.action).not.toBe('switch_flow');
+  });
   it('does not turn an informational statement into a restaurant preference when metadata claims correction', () => {
     const current = context();
     current.message.text = 'I want to know about romantic restaurants';

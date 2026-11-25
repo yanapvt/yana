@@ -17,6 +17,52 @@ function inbound(text: string): InboundMessage {
 }
 
 describe('ConversationControlPlane', () => {
+  it('persists a switched restaurant draft and pauses only the prior active workflow', async () => {
+    const userId = 'whatsapp:+15550000000';
+    const hotel: any = { id: 'hotel-1', revision: 3, lifecycleStatus: 'active', flow: 'hotel', state: 'results',
+      stage: 'results', schema: 'search_hotels', fields: { location: 'Galle' }, requiredFields: ['location'], updatedAt: '2026-10-16T00:00:00.000Z' };
+    let restaurant: any = null;
+    const pausedExcursion: any = { id: 'excursion-1', revision: 2, lifecycleStatus: 'paused', flow: 'excursion',
+      state: 'awaiting_preferences', stage: 'awaiting_preferences', schema: 'search_excursions', fields: { destination: 'Ella' }, requiredFields: ['destination'], updatedAt: '2026-10-15T00:00:00.000Z' };
+    const loader = new ActiveConversationStateLoader({
+      loadHotel: vi.fn(async () => hotel), loadRestaurant: vi.fn(async () => restaurant),
+      loadExcursion: vi.fn(async () => pausedExcursion), loadLogistics: vi.fn().mockResolvedValue(null), loadItinerary: vi.fn().mockResolvedValue(null),
+    });
+    const lifecycle = fixtureLifecycle({ hotel, getRestaurant: () => restaurant, setRestaurant: (value) => { restaurant = value; }, excursion: pausedExcursion });
+    const control = new ConversationControlPlane({ stateLoader: loader, workflowSessions: lifecycle,
+      contextBuilder: new ContextBuilder({ findRecentByTraveller: async () => [] }) });
+    const state = await control.transitionToDraft(userId, switchPlan('restaurant', { location: 'Colombo' }, hotel), 'restaurants in Colombo');
+    expect(state).toMatchObject({ flow: 'restaurant', collectedFields: { location: 'Colombo' } });
+    expect(hotel.lifecycleStatus).toBe('paused');
+    expect(pausedExcursion.lifecycleStatus).toBe('paused');
+  });
+
+  it('restores the exact prior workflow when draft persistence fails', async () => {
+    const hotel: any = { id: 'hotel-1', revision: 3, lifecycleStatus: 'active', flow: 'hotel', state: 'results', stage: 'results', schema: 'search_hotels', fields: { location: 'Galle' }, requiredFields: ['location'], updatedAt: '2026-10-16T00:00:00.000Z' };
+    let restaurant: any = null;
+    const loader = new ActiveConversationStateLoader({ loadHotel: vi.fn(async () => hotel), loadRestaurant: vi.fn(async () => restaurant), loadExcursion: vi.fn().mockResolvedValue(null), loadLogistics: vi.fn().mockResolvedValue(null), loadItinerary: vi.fn().mockResolvedValue(null) });
+    const lifecycle = fixtureLifecycle({ hotel, getRestaurant: () => restaurant, setRestaurant: (value) => { restaurant = value; }, failRestaurantSave: true });
+    const control = new ConversationControlPlane({ stateLoader: loader, workflowSessions: lifecycle, contextBuilder: new ContextBuilder({ findRecentByTraveller: async () => [] }) });
+    await expect(control.transitionToDraft('whatsapp:+15550000000', switchPlan('restaurant', { location: 'Colombo' }, hotel), 'restaurants')).rejects.toThrow();
+    expect(hotel.lifecycleStatus).toBe('active');
+    expect(restaurant).toBeNull();
+  });
+
+  it('does not report a successful transition when both persistence and compensation fail', async () => {
+    const hotel: any = { id: 'hotel-1', revision: 3, lifecycleStatus: 'active', flow: 'hotel', state: 'results', stage: 'results', schema: 'search_hotels', fields: { location: 'Galle' }, requiredFields: ['location'], updatedAt: '2026-10-16T00:00:00.000Z' };
+    const pausedExcursion: any = { id: 'excursion-1', revision: 2, lifecycleStatus: 'paused', flow: 'excursion', state: 'awaiting_preferences', stage: 'awaiting_preferences', schema: 'search_excursions', fields: { destination: 'Ella' }, requiredFields: ['destination'], updatedAt: '2026-10-15T00:00:00.000Z' };
+    const loader = new ActiveConversationStateLoader({ loadHotel: vi.fn(async () => hotel), loadRestaurant: vi.fn().mockResolvedValue(null), loadExcursion: vi.fn(async () => pausedExcursion), loadLogistics: vi.fn().mockResolvedValue(null), loadItinerary: vi.fn().mockResolvedValue(null) });
+    const lifecycle = fixtureLifecycle({ hotel, getRestaurant: () => null, setRestaurant: vi.fn(), excursion: pausedExcursion, failRestaurantSave: true, failHotelResume: true });
+    const control = new ConversationControlPlane({ stateLoader: loader, workflowSessions: lifecycle, contextBuilder: new ContextBuilder({ findRecentByTraveller: async () => [] }) });
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await expect(control.transitionToDraft('whatsapp:+15550000000', switchPlan('restaurant', { location: 'Colombo' }, hotel), 'restaurants')).rejects.toMatchObject({ code: 'CONTEXT_UNAVAILABLE', message: expect.stringContaining('restoration of hotel failed') });
+    expect(hotel.lifecycleStatus).toBe('paused');
+    expect(pausedExcursion.lifecycleStatus).toBe('paused');
+    expect(diagnostic).toHaveBeenCalledWith('workflow_transition_compensation_failed', expect.objectContaining({
+      fromFlow: 'hotel', toFlow: 'restaurant', persistenceError: 'persist failed', compensationError: 'resume failed',
+    }));
+    diagnostic.mockRestore();
+  });
   it('keeps a short restaurant location answer without automatically searching', async () => {
     const stateLoader = new ActiveConversationStateLoader({
       loadHotel: vi.fn().mockResolvedValue(null),
@@ -263,3 +309,22 @@ describe('ConversationControlPlane', () => {
     expect(result.missingFields).not.toContain('location');
   });
 });
+
+function switchPlan(flow: 'restaurant' | 'excursion', fields: Record<string, unknown>, active: any): any {
+  return { context: { activeSession: { flow: active.flow, id: active.id, revision: active.revision, collectedFields: active.fields } },
+    decision: { action: 'switch_flow', targetFlow: flow, entities: fields,
+      sessionPatch: { flow, collectedFields: fields, requiredFields: ['location'], missingFields: [] } } };
+}
+
+function fixtureLifecycle(input: { hotel: any; getRestaurant: () => any; setRestaurant: (value: any) => void; excursion?: any; failRestaurantSave?: boolean; failHotelResume?: boolean }): any {
+  const noop = { pause: vi.fn(async () => undefined), resume: vi.fn(async () => undefined), saveAwaitingPreferences: vi.fn(async () => undefined) };
+  return {
+    hotel: { pause: vi.fn(async () => { input.hotel.lifecycleStatus = 'paused'; }), resume: vi.fn(async () => { if (input.failHotelResume) throw new Error('resume failed'); input.hotel.lifecycleStatus = 'active'; }), saveAwaitingPreferences: noop.saveAwaitingPreferences },
+    restaurant: { pause: noop.pause, resume: noop.resume, saveAwaitingPreferences: vi.fn(async (_user: string, fields: Record<string, unknown>) => {
+      if (input.failRestaurantSave) throw new Error('persist failed');
+      input.setRestaurant({ id: 'restaurant-1', revision: 1, lifecycleStatus: 'active', flow: 'restaurant', state: 'awaiting_preferences', stage: 'awaiting_preferences', schema: 'search_restaurants', fields, requiredFields: ['location'], updatedAt: '2026-10-16T00:01:00.000Z' });
+    }) },
+    excursion: { pause: vi.fn(async () => { if (input.excursion?.lifecycleStatus === 'active') input.excursion.lifecycleStatus = 'paused'; }), resume: noop.resume, saveAwaitingPreferences: noop.saveAwaitingPreferences },
+    logistics: noop, itinerary: noop,
+  };
+}

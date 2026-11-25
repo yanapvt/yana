@@ -10,7 +10,8 @@ const mocks = vi.hoisted(() => ({
   interpret: vi.fn(), lock: vi.fn(),
 }));
 vi.mock('../orchestration/ConversationControlPlane.js', () => ({
-  getConversationControlPlane: () => ({ acceptEvent: mocks.acceptEvent, interpret: mocks.interpret }),
+  getConversationControlPlane: () => ({ acceptEvent: mocks.acceptEvent,
+    interpretCanonicalEvent: mocks.interpret, interpret: mocks.interpret }),
 }));
 vi.mock('../services/WorkflowLockService.js', () => ({
   withWorkflowLock: (userId: string, operation: () => Promise<unknown>) => mocks.lock(userId, operation),
@@ -77,7 +78,7 @@ describe('itinerary website event adapter', () => {
     }));
     expect(mocks.updateWorkspaceState).toHaveBeenCalledOnce();
     expect(mocks.lock).toHaveBeenCalledWith(userId, expect.any(Function));
-    expect(mocks.interpret).not.toHaveBeenCalled();
+    expect(mocks.interpret).toHaveBeenCalledOnce();
   });
 
   it('sends a validated edit action through the same boundary before applying it', async () => {
@@ -95,10 +96,10 @@ describe('itinerary website event adapter', () => {
     }));
     expect(mocks.apply).toHaveBeenCalledWith(userId, command);
     expect(mocks.lock).toHaveBeenCalledWith(userId, expect.any(Function));
-    expect(mocks.interpret).not.toHaveBeenCalled();
+    expect(mocks.interpret).toHaveBeenCalledOnce();
   });
 
-  it('uses the primary reasoning path to clarify an ambiguous website edit without changing state', async () => {
+  it('reuses the canonical reasoning result to clarify an ambiguous website edit without changing state', async () => {
     const token = tokens.createToken(userId, 'itinerary');
     tokens.bindRevision(token, 'itinerary', workspace.currentVersion, workspace.tripId);
     const csrf = tokens.createCsrfToken(token, 'itinerary');
@@ -112,9 +113,9 @@ describe('itinerary website event adapter', () => {
       channel: 'website_ui', eventType: 'ui_action', workflowId: 'trip-1', expectedStateVersion: 4,
       payload: { action: 'edit_itinerary', pendingChange: 'Make tomorrow more relaxed' },
     }));
+    expect(mocks.interpret).toHaveBeenCalledOnce();
     expect(mocks.interpret).toHaveBeenCalledWith(expect.objectContaining({
-      event: expect.objectContaining({ workflowId: 'trip-1', channel: 'website_ui' }),
-      text: 'Make tomorrow more relaxed', inboundMessage: expect.objectContaining({ from: userId }),
+      workflowId: 'trip-1', channel: 'website_ui', eventType: 'ui_action',
     }));
     expect(mocks.updateWorkspaceState).not.toHaveBeenCalled();
     expect(mocks.apply).not.toHaveBeenCalled();

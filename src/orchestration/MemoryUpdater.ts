@@ -13,12 +13,14 @@ export class MemoryUpdater {
   constructor(private readonly travellerMemories: TravellerMemoryRepository = new PostgresTravellerMemoryRepository()) {}
 
   async persistContextMemories(context: OrchestrationContext, update: MemoryUpdateResult): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
-    const grounded = supportedMemoryCandidates(update.memoryCandidates ?? [], context.message.text);
-    if (!grounded.length) return { status: 'durable', reason: 'No traveller-supported context proposed' };
-    try {
-      await this.travellerMemories.saveCandidates(context.userId, context.message.messageId, grounded, 'trip:current');
-      return { status: 'durable', reason: 'Validated traveller context persisted' };
-    } catch { return { status: 'failed', reason: 'Traveller context could not be persisted' }; }
+    // Conversation facts are ephemeral context, not durable traveller memory.
+    // Profile changes retain their existing authorised form path, and booking
+    // snapshots retain their transaction-specific repositories. In particular,
+    // do not create a proposed database record simply because a model suggests
+    // it might later be useful to remember.
+    void context;
+    void update;
+    return { status: 'durable', reason: 'Conversational memory candidates are not durably persisted' };
   }
   async persistUpdate(context: OrchestrationContext, update: MemoryUpdateResult): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
     if (update.profilePatch) return { status: 'failed', reason: 'Profile corrections require the approved profile form' };

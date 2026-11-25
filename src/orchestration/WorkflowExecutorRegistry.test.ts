@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { OrchestrationResult } from './Orchestrator.js';
 import { WorkflowExecutorRegistry } from './WorkflowExecutorRegistry.js';
 
-function plan(targetFlow: 'restaurant' | 'hotel', activeFlow?: 'restaurant' | 'hotel') {
+function plan(targetFlow: 'restaurant' | 'hotel', activeFlow?: 'restaurant' | 'hotel',
+  action: 'continue_flow' | 'execute_search' | 'handle_command' | 'ask_clarifying_question' = 'continue_flow') {
   return {
     context: {
       userId: 'user-1',
@@ -26,7 +27,7 @@ function plan(targetFlow: 'restaurant' | 'hotel', activeFlow?: 'restaurant' | 'h
       shouldUseLLM: false,
     },
     decision: {
-      action: 'continue_flow',
+      action,
       intent: targetFlow === 'restaurant' ? 'restaurant_search' : 'hotel_search',
       targetFlow,
       confidence: 1,
@@ -46,7 +47,7 @@ describe('WorkflowExecutorRegistry', () => {
     registry.register('restaurant', restaurant);
     registry.register('hotel', hotel);
 
-    const result = await registry.execute(plan('restaurant', 'restaurant'), {}, {
+    const result = await registry.execute(plan('restaurant', 'restaurant', 'handle_command'), {}, {
       requireActiveFlow: true,
     });
 
@@ -54,6 +55,18 @@ describe('WorkflowExecutorRegistry', () => {
     expect(restaurant).toHaveBeenCalledOnce();
     expect(hotel).not.toHaveBeenCalled();
   });
+
+  it.each(['continue_flow', 'ask_clarifying_question'] as const)(
+    'does not execute a conversational %s decision', async (action) => {
+      const restaurant = vi.fn().mockResolvedValue({ handled: true, reply: 'restaurants' });
+      const registry = new WorkflowExecutorRegistry<Record<string, never>>();
+      registry.register('restaurant', restaurant);
+      await expect(registry.execute(plan('restaurant', 'restaurant', action), {}, {
+        requireActiveFlow: true,
+      })).resolves.toEqual({ handled: false });
+      expect(restaurant).not.toHaveBeenCalled();
+    }
+  );
 
   it('does not let a new intent consume the old active workflow as a continuation', async () => {
     const registry = new WorkflowExecutorRegistry<Record<string, never>>();
