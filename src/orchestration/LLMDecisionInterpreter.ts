@@ -21,15 +21,25 @@ const ALLOWED_SCHEMAS = [
   'general_inquiry',
 ] as const;
 
+/** Explore has no active workflow, so the central interpreter needs the
+ * registered service contracts to classify an explicit new request. Listing a
+ * schema is descriptive only; CORE still authorizes every lifecycle mutation
+ * and provider action. */
+export function registeredSchemas(): string[] {
+  // Cross-vertical switches can be explicit while another workflow is active;
+  // context and CORE decide whether a proposed target is valid.
+  return [...ALLOWED_SCHEMAS];
+}
+
 /** Adapts the existing structured LLM service to the bounded Orchestrator contract. */
 export class LLMDecisionInterpreter implements LLMInterpreter {
   async interpret(prompt: string, context: OrchestrationContext): Promise<LLMInterpretation> {
     const decision = await getLLMService().decide({
       ...modelContext(context),
-      // A schema is an execution contract. The model may still identify a
-      // service by intent; we only expose the currently relevant contract.
-      availableSchemas: context.activeSession?.activeSchema
-        ? [context.activeSession.activeSchema, 'general_inquiry'] : ['general_inquiry'],
+      // In Explore, make every registered service contract available so an
+      // explicit new request can be represented as a CORE-checkable proposal.
+      // This does not authorize a workflow or provider operation.
+      availableSchemas: registeredSchemas(),
     }, prompt);
 
     try { return validateAndMapDecision(decision, context.activeSession?.flow); }
@@ -47,6 +57,7 @@ export function validateAndMapDecision(
   if (intent === 'unclear') {
     return {
       role: decision.intent === 'general_inquiry' ? 'question_or_faq' : 'unclear',
+      structuredOperation: decision.structuredOperation,
       intent,
       entities: {},
       confidence: decision.intent === 'general_inquiry' ? decision.confidence : Math.min(decision.confidence, 0.49),
@@ -55,6 +66,8 @@ export function validateAndMapDecision(
       question: decision.clarificationQuestion,
       followUpQuestion: decision.followUpQuestion,
       responseText: decision.responseText,
+      knowledgeRequest: decision.knowledgeRequest,
+      destinationUpdate: decision.destinationUpdate,
       clarificationRequired: requiresClarification,
       taskTransition: decision.taskTransition,
       recommendedSchema: decision.recommendedSchema,
@@ -76,6 +89,7 @@ export function validateAndMapDecision(
   }
   const entities = { ...parameters, ...updates };
   return {
+    structuredOperation: decision.structuredOperation,
     role: roleForDecision(decision, targetFlow, activeFlow),
     intent,
     entities,
@@ -85,6 +99,8 @@ export function validateAndMapDecision(
     question: decision.clarificationQuestion,
     followUpQuestion: decision.followUpQuestion,
     responseText: decision.responseText,
+    knowledgeRequest: decision.knowledgeRequest,
+    destinationUpdate: decision.destinationUpdate,
     clarificationRequired: requiresClarification,
     taskTransition: decision.taskTransition,
     recommendedSchema: decision.recommendedSchema,

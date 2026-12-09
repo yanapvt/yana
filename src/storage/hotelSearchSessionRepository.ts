@@ -1,14 +1,15 @@
 import crypto from 'node:crypto';
 import { assertExpectedRevision, PersistenceError } from './Persistence.js';
 import { pool } from '../db/connection.js';
+import type { PoolClient } from 'pg';
 import { appendWorkflowTransition } from './WorkflowTransitionAudit.js';
 import type { HotelSearchSession } from '../services/hotelSearchSessionService.js';
 
 const HOTEL_SESSIONS_KEY = 'yanaHotelSearchSessions';
 
 export interface HotelSearchSessionRepository {
-  upsert(session: HotelSearchSession, expectedRevision?: number): Promise<void>;
-  findLatestActiveByUserId(userId: string): Promise<HotelSearchSession | null>;
+  upsert(session: HotelSearchSession, expectedRevision?: number, transaction?: PoolClient): Promise<void>;
+  findLatestActiveByUserId(userId: string, transaction?: PoolClient): Promise<HotelSearchSession | null>;
   clearActiveByUserId(userId: string): Promise<void>;
 }
 
@@ -51,12 +52,13 @@ interface PreferencesRow {
 }
 
 export class PostgresHotelSearchSessionRepository implements HotelSearchSessionRepository {
-  async upsert(session: HotelSearchSession, expectedRevision?: number): Promise<void> {
+  /** A supplied client is owned by the caller, including commit and rollback. */
+  async upsert(session: HotelSearchSession, expectedRevision?: number, transaction?: PoolClient): Promise<void> {
     const phoneNumber = normalizePhoneNumber(session.whatsappUserId);
-    const client = await pool.connect();
+    const client = transaction ?? await pool.connect();
 
     try {
-      await client.query('BEGIN');
+      if (!transaction) await client.query('BEGIN');
       // The first inbound message can arrive before the profile form is
       // completed. Persisting its profile-required session must therefore
       // establish the identity row instead of assuming the user already exists.
@@ -116,18 +118,18 @@ export class PostgresHotelSearchSessionRepository implements HotelSearchSessionR
         ]
       );
       await appendWorkflowTransition(client, 'hotel', session);
-      await client.query('COMMIT');
+      if (!transaction) await client.query('COMMIT');
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!transaction) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!transaction) client.release();
     }
   }
 
-  async findLatestActiveByUserId(userId: string): Promise<HotelSearchSession | null> {
+  async findLatestActiveByUserId(userId: string, transaction?: PoolClient): Promise<HotelSearchSession | null> {
     const phoneNumber = normalizePhoneNumber(userId);
-    const result = await pool.query<PreferencesRow>(
+    const result = await (transaction ?? pool).query<PreferencesRow>(
       `SELECT user_preferences.notification_preferences
        FROM users
        JOIN user_preferences ON user_preferences.user_id = users.user_id
@@ -138,6 +140,7 @@ export class PostgresHotelSearchSessionRepository implements HotelSearchSessionR
       .filter((session) => session.whatsappUserId === userId && session.state !== 'reset')
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
 
+    if (sessions.length > 1) throw new PersistenceError('conflict');
     return sessions[0] ?? null;
   }
 

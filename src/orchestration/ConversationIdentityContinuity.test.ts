@@ -8,6 +8,7 @@ import { normalizeMetaWhatsAppInboundMessage } from '../utils/metaWhatsAppMessag
 import { ActiveConversationStateLoader } from './ActiveConversationStateLoader.js';
 import { createInboundConversationEvent, createWebsiteConversationEvent } from './CanonicalConversationEvent.js';
 import { ConversationControlPlane } from './ConversationControlPlane.js';
+import { setWorkflowLifecycleFixture } from '../tests/fixtures/workflowLifecycle.js';
 import { JourneyEventCheckpointService } from '../services/JourneyEventCheckpointService.js';
 import { ItinerarySessionService, type ItinerarySession } from '../services/itinerarySessionService.js';
 import { ItineraryPlannerService } from '../services/ItineraryPlannerService.js';
@@ -31,7 +32,7 @@ describe('traveller identity and session continuity', () => {
       loadLogistics: async () => null, loadItinerary: async () => null,
     });
     const control = new ConversationControlPlane({ stateLoader: loader, checkpoints: new JourneyEventCheckpointService({
-      saveAccepted: async () => undefined, findByUserId: async () => null,
+      receive: async (checkpoint) => ({ eventId: checkpoint.eventId, status: 'received', inserted: true, claimId: '00000000-0000-4000-8000-000000000001' }), saveAccepted: async () => undefined, findByUserId: async () => null,
     }, new FixtureStateStore() as any) });
     const start = await control.acceptEvent(createInboundConversationEvent(normalizeInboundMessage({
       MessageSid: 'SM-date-start', From: userId, To: 'whatsapp:+14155238886', Body: 'An excursion in Ella',
@@ -96,7 +97,7 @@ describe('traveller identity and session continuity', () => {
       loadLogistics: async () => null, loadItinerary: async () => null,
     });
     const control = new ConversationControlPlane({ stateLoader: loader, checkpoints: new JourneyEventCheckpointService({
-      saveAccepted: async () => undefined, findByUserId: async () => null,
+      receive: async (checkpoint) => ({ eventId: checkpoint.eventId, status: 'received', inserted: true, claimId: '00000000-0000-4000-8000-000000000001' }), saveAccepted: async () => undefined, findByUserId: async () => null,
     }, new FixtureStateStore() as any) });
     const first = await control.acceptEvent(createInboundConversationEvent(normalizeInboundMessage({
       MessageSid: 'SM-excursion-start', From: userId, To: 'whatsapp:+14155238886', Body: 'Excursions in Ella',
@@ -107,7 +108,7 @@ describe('traveller identity and session continuity', () => {
 
     const tokens = new FormTokenService();
     const token = tokens.createToken(userId, 'excursion');
-    await sessions.pause(userId);
+    await setWorkflowLifecycleFixture(sessions, userId, 'paused');
     const paused = (await sessions.getAuthoritative(userId))!;
     tokens.bindRevision(token, 'excursion', paused.revision!, paused.id);
     const bound = tokens.resolveToken(token, 'excursion')!;
@@ -170,7 +171,7 @@ describe('traveller identity and session continuity', () => {
       },
     });
     const control = new ConversationControlPlane({ stateLoader: loader, checkpoints: new JourneyEventCheckpointService({
-      saveAccepted: async () => undefined, findByUserId: async () => null,
+      receive: async (checkpoint) => ({ eventId: checkpoint.eventId, status: 'received', inserted: true, claimId: '00000000-0000-4000-8000-000000000001' }), saveAccepted: async () => undefined, findByUserId: async () => null,
     }, new FixtureStateStore() as any) });
     const selection = await control.acceptEvent(createWebsiteConversationEvent({
       sourceEventId: 'ui-select-day-2', correlationId: 'corr-ui-selection', userId,

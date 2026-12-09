@@ -47,7 +47,9 @@ describe('WorkflowExecutorRegistry', () => {
     registry.register('restaurant', restaurant);
     registry.register('hotel', hotel);
 
-    const result = await registry.execute(plan('restaurant', 'restaurant', 'handle_command'), {}, {
+    const command = plan('restaurant', 'restaurant', 'handle_command');
+    command.analysis.command = 'details';
+    const result = await registry.execute(command, {}, {
       requireActiveFlow: true,
     });
 
@@ -55,6 +57,19 @@ describe('WorkflowExecutorRegistry', () => {
     expect(restaurant).toHaveBeenCalledOnce();
     expect(hotel).not.toHaveBeenCalled();
   });
+
+  it.each([undefined, 'book', 'resume', 'reset'] as const)(
+    'rejects lifecycle-capable or unclassified commands without a CORE operation grant: %s', async (command) => {
+      const restaurant = vi.fn().mockResolvedValue({ handled: true, reply: 'restaurants' });
+      const registry = new WorkflowExecutorRegistry<Record<string, never>>();
+      registry.register('restaurant', restaurant);
+      const candidate = plan('restaurant', 'restaurant', 'handle_command');
+      candidate.analysis.command = command;
+      await expect(registry.execute(candidate, {}, { requireActiveFlow: true }))
+        .resolves.toEqual({ handled: false });
+      expect(restaurant).not.toHaveBeenCalled();
+    }
+  );
 
   it.each(['continue_flow', 'ask_clarifying_question'] as const)(
     'does not execute a conversational %s decision', async (action) => {

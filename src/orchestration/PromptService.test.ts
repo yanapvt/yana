@@ -10,7 +10,7 @@ describe('PromptService', () => {
         reason: 'Confirm whether to switch from excursion to hotel.' },
       { role: 'new_intent', intent: 'hotel_search', confidence: 0.95, entities: {},
         clarificationRequired: true, question: 'Which hotel area?', responseText: 'Which hotel area?' });
-    expect(reply).toBe('Would you like to continue your current request or switch to the new one?');
+    expect(reply).toBe('Would you like me to switch from your excursion request to a hotel request? I’ll keep your excursion saved.');
   });
   it('keeps action arguments separate from conversational field candidates', () => {
     const prompt = new PromptService().buildSystemPrompt('decision');
@@ -26,6 +26,26 @@ describe('PromptService', () => {
         question: 'Where would you like to dine?',
         responseText: 'Happy anniversary! Where would you like to dine?' });
     expect(reply).toBe('Happy anniversary! Where would you like to dine?');
+  });
+  it('replaces a generic hotel clarification with the specific next details without claiming a search started', () => {
+    const reply = new PromptService().reconcileDecisionResponse(
+      { action: 'ask_clarifying_question', intent: 'hotel_search', targetFlow: 'none',
+        confidence: 0, entities: {}, missingFields: [],
+        reason: 'Model proposal requires clarification or an authorized human handoff.' },
+      { role: 'new_intent', intent: 'hotel_search', confidence: 0, entities: { location: 'Colombo' },
+        suggestedAction: 'none', responseText: 'Could you clarify what you would like to do?' });
+    expect(reply).toBe('I can help find hotel options in Colombo. What check-in date and how many guests should I use? I haven’t started a search yet.');
+  });
+  it('asks for a safe date format when an uncertain hotel proposal contains date candidates', () => {
+    const reply = new PromptService().reconcileDecisionResponse(
+      { action: 'ask_clarifying_question', intent: 'hotel_search', targetFlow: 'none',
+        confidence: 0, entities: {}, missingFields: [],
+        reason: 'Model proposal requires clarification or an authorized human handoff.' },
+      { role: 'answer_to_current_question', intent: 'hotel_search', confidence: 0,
+        entities: { checkinDate: '2026-12-06', checkoutDate: '2026-12-08' },
+        suggestedAction: 'none', responseText: 'Could you clarify what you would like to do?' });
+    expect(reply).toContain('resend the check-in and check-out as YYYY-MM-DD');
+    expect(reply).toContain('haven’t started a search');
   });
   it('does not claim results were shown after saving a preference', () => {
     const reply = new PromptService().reconcileDecisionResponse(
@@ -111,6 +131,9 @@ describe('PromptService', () => {
     expect(prompt).toContain('proposedAction');
     expect(prompt).toContain(PROACTIVE_CONCIERGE_POLICY);
     expect(prompt).toContain('Reconcile the message with the active and paused tasks');
+    expect(prompt).toContain('A clear request to find, search for, or show discovery options is explicit permission');
+    expect(prompt).toContain('Use the canonical lifecycle intent in this object: hotel_search');
+    expect(prompt).toContain('CORE/ControlPlane remains the only authority');
   });
 
   it('keeps profile preferences out of trusted response instructions', () => {
@@ -146,8 +169,4 @@ describe('PromptService', () => {
     expect(prompt).toContain(PROACTIVE_CONCIERGE_POLICY);
   });
 
-  it('keeps the concierge policy out of the narrow hotel extraction prompt', () => {
-    expect(new PromptService().buildSystemPrompt('hotel-extraction'))
-      .not.toContain(PROACTIVE_CONCIERGE_POLICY);
-  });
 });

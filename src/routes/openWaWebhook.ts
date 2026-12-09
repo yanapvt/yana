@@ -35,12 +35,32 @@ router.post(
       }
 
       const inboundMessage = normalizeOpenWaInboundMessage(payload);
-      const deduplication = await claimOpenWaMessage(
-        getOpenWaDeduplicationKey(req) || inboundMessage.messageId,
-        correlationId
-      );
+      const identity = getOpenWaDeduplicationIdentity(req, inboundMessage.messageId);
+      if (!identity.value) {
+        // Never include message IDs, addresses, message content or signature
+        // values in logs. The identity source is enough to diagnose provider
+        // payload shape without creating a reusable user identifier.
+        console.warn('openwa_webhook_idempotency_unavailable', {
+          correlationId,
+          reason: 'missing_event_identity',
+          identitySource: identity.source,
+          inputType: inboundMessage.inputType,
+          redacted: true,
+        });
+        res.status(503).json({ ok: false, error: 'Webhook idempotency unavailable' });
+        return;
+      }
+
+      const deduplication = await claimOpenWaMessage(identity.value, correlationId);
 
       if (deduplication === 'unavailable') {
+        console.warn('openwa_webhook_idempotency_unavailable', {
+          correlationId,
+          reason: 'durable_claim_unavailable',
+          identitySource: identity.source,
+          inputType: inboundMessage.inputType,
+          redacted: true,
+        });
         res.status(503).json({ ok: false, error: 'Webhook idempotency unavailable' });
         return;
       }
@@ -160,13 +180,21 @@ function getOpenWaSignature(req: Request): string | undefined {
   return value?.trim();
 }
 
-function getOpenWaDeduplicationKey(req: Request): string | undefined {
+type OpenWaIdentitySource = 'header_idempotency_key' | 'header_delivery_id' | 'normalized_message_id' | 'missing';
+
+function getOpenWaDeduplicationIdentity(
+  req: Request,
+  normalizedMessageId: string
+): { value?: string; source: OpenWaIdentitySource } {
   const idempotencyKey = req.header('x-openwa-idempotency-key')?.trim();
   if (idempotencyKey && !/_unknown(?:_|$)/i.test(idempotencyKey)) {
-    return idempotencyKey;
+    return { value: idempotencyKey, source: 'header_idempotency_key' };
   }
 
-  return req.header('x-openwa-delivery-id')?.trim();
+  const deliveryId = req.header('x-openwa-delivery-id')?.trim();
+  if (deliveryId) return { value: deliveryId, source: 'header_delivery_id' };
+  if (normalizedMessageId.trim()) return { value: normalizedMessageId, source: 'normalized_message_id' };
+  return { source: 'missing' };
 }
 
 function timingSafeEqual(received: string, expected: string): boolean {

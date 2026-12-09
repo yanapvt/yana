@@ -1,0 +1,9 @@
+# Proposed knowledge context boundary
+
+The existing interpreter returns both a semantic proposal and a proposed reply in one call. No current contract lets CORE authorise knowledge retrieval after interpreting a question and then request a grounded answer. Injecting keyword-selected records before interpretation would bypass the requested semantic-first authority; returning the existing proposed reply would leave it ungrounded.
+
+A bounded future contract should carry a validated information request (destination/entity, topic and source type) from the semantic proposal through DecisionEngine and ControlPlane. A read-only retrieval operation may return a small set of records with source, licence, review status and freshness. A separate wording operation can then use only that bounded context and must preserve references; its output must not change the validated decision, workflow, fields or authorisation. Empty, stale and unavailable sources must be explicit. Operational providers remain behind their own authorised execution boundaries. This proposal is not implemented or activated.
+
+Current local reference data is limited to four UNESCO-linked heritage summaries. It has no live hours, routes, availability, booking or weather data. Each record contains its source and licence; review applicable attribution and share-alike terms before redistributing derived content. No third-party images are included.
+
+Existing Places discovery adapters are in `src/services/GooglePlaces{Hotel,Restaurant,Excursion}BrowsingService.ts`; optional Open-Meteo enrichment is in `src/services/WeatherContextService.ts`. Neither has been live-verified in this task. No connected Google Routes or Wikimedia retrieval was identified in the source inventory. Provider records must not be copied into this static reference list.

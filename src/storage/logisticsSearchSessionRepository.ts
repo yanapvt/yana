@@ -1,25 +1,27 @@
 import { assertExpectedRevision, PersistenceError } from './Persistence.js';
 import { pool } from '../db/connection.js';
+import type { PoolClient } from 'pg';
 import { appendWorkflowTransition } from './WorkflowTransitionAudit.js';
 import type { LogisticsSearchSession } from '../services/logisticsSearchSessionService.js';
 
 const LOGISTICS_SESSIONS_KEY = 'yanaLogisticsSearchSessions';
 
 export interface LogisticsSearchSessionRepository {
-  upsert(session: LogisticsSearchSession, expectedRevision?: number): Promise<void>;
-  findLatestActiveByUserId(userId: string): Promise<LogisticsSearchSession | null>;
+  upsert(session: LogisticsSearchSession, expectedRevision?: number, transaction?: PoolClient): Promise<void>;
+  findLatestActiveByUserId(userId: string, transaction?: PoolClient): Promise<LogisticsSearchSession | null>;
   clearActiveByUserId(userId: string): Promise<void>;
 }
 
 export class PostgresLogisticsSearchSessionRepository
   implements LogisticsSearchSessionRepository
 {
-  async upsert(session: LogisticsSearchSession, expectedRevision?: number): Promise<void> {
+  /** A supplied client is owned by the caller, including commit and rollback. */
+  async upsert(session: LogisticsSearchSession, expectedRevision?: number, transaction?: PoolClient): Promise<void> {
     const phoneNumber = normalizePhoneNumber(session.whatsappUserId);
-    const client = await pool.connect();
+    const client = transaction ?? await pool.connect();
 
     try {
-      await client.query('BEGIN');
+      if (!transaction) await client.query('BEGIN');
       const userResult = await client.query<{ user_id: string }>(
         `SELECT user_id FROM users WHERE phone_number = $1`,
         [phoneNumber]
@@ -70,18 +72,18 @@ export class PostgresLogisticsSearchSessionRepository
         ]
       );
       await appendWorkflowTransition(client, 'logistics', session);
-      await client.query('COMMIT');
+      if (!transaction) await client.query('COMMIT');
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!transaction) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!transaction) client.release();
     }
   }
 
-  async findLatestActiveByUserId(userId: string): Promise<LogisticsSearchSession | null> {
+  async findLatestActiveByUserId(userId: string, transaction?: PoolClient): Promise<LogisticsSearchSession | null> {
     const phoneNumber = normalizePhoneNumber(userId);
-    const result = await pool.query<PreferencesRow>(
+    const result = await (transaction ?? pool).query<PreferencesRow>(
       `SELECT user_preferences.notification_preferences
        FROM users
        JOIN user_preferences ON user_preferences.user_id = users.user_id
@@ -92,6 +94,7 @@ export class PostgresLogisticsSearchSessionRepository
       .filter((session) => session.whatsappUserId === userId && session.state !== 'reset')
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
 
+    if (sessions.length > 1) throw new PersistenceError('conflict');
     return sessions[0] ?? null;
   }
 

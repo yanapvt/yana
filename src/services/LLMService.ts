@@ -17,6 +17,9 @@ import { PromptService, type LLMPurpose } from '../orchestration/PromptService.j
 import { decisionOutputSchema } from '../orchestration/WorkflowDefinitions.js';
 import { ZodError } from 'zod';
 
+const MAX_SAFE_DECISION_RETRY_AFTER_MS = 30_000;
+const PROVIDER_COOLDOWN_MARGIN_MS = 100;
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -26,6 +29,7 @@ import { ZodError } from 'zod';
  */
 export interface ContextPackage {
   conversationTopic?: string;
+  destinationContext?: { current: string | null; comparisons: string[] } | null;
   pendingQuestion?: { text: string; expectedAnswerType?: string; workflowId?: string };
   pendingClarification?: string;
   allowedUIModes?: string[];
@@ -75,7 +79,7 @@ export interface ContextPackage {
     pendingDecisions?: { locationConfirmation?: string; sourcingConsent?: boolean; humanHandoffConsent?: boolean };
   };
   pausedTasks?: Array<{
-    currentIntent: string; activeSchema?: string; revision?: number; updatedAt?: string;
+    id?: string; currentIntent: string; activeSchema?: string; revision?: number; updatedAt?: string;
     lifecycleStatus?: 'active' | 'paused'; state?: string;
     collectedFields: Record<string, unknown>; missingFields: string[];
     pendingDecisions?: { locationConfirmation?: string; sourcingConsent?: boolean; humanHandoffConsent?: boolean };
@@ -106,6 +110,15 @@ const DECISION_TOOL = {
       type: 'object',
       properties: {
         responseText: { type: 'string' },
+        destinationUpdate: { type: 'object', properties: { action: { type: 'string', enum: ['set', 'compare', 'clear'] },
+          destinations: { type: 'array', items: { type: 'string' }, maxItems: 2 } },
+          required: ['action', 'destinations'], additionalProperties: false },
+        knowledgeRequest: { type: 'object', properties: {
+          destinations: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 2 },
+          topics: { type: 'array', items: { type: 'string' }, maxItems: 3 },
+          informationNeed: { type: 'string' },
+          contextAction: { type: 'string', enum: ['set', 'compare', 'reference', 'none'] },
+        }, required: ['destinations', 'topics', 'informationNeed'], additionalProperties: false },
         intent: { type: 'string' },
         parameters: { type: 'object', additionalProperties: true },
         fieldUpdates: { type: 'object', additionalProperties: true },
@@ -122,6 +135,37 @@ const DECISION_TOOL = {
           name: { type: 'string', enum: ['none', 'search', 'open_form', 'handoff'] },
           arguments: { type: 'object', additionalProperties: true },
         }, required: ['name', 'arguments'] },
+        structuredOperation: {
+          description: 'Optional semantic proposal only. CORE validates identities, revisions, criteria, authorization and execution separately.',
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['update_draft', 'submit_form', 'edit_itinerary', 'workflow_transition'] },
+            operation: { type: 'string', enum: ['create', 'switch', 'pause', 'resume', 'update'] },
+            intent: { type: 'string' },
+            source: { anyOf: [{ type: 'object', properties: {
+              workflow: { type: 'string', enum: ['hotel', 'restaurant', 'excursion', 'logistics', 'itinerary'] },
+              id: { type: 'string' }, expectedRevision: { type: 'integer', minimum: 0 },
+              expectedLifecycleStatus: { type: 'string', enum: ['active', 'paused'] },
+            }, required: ['workflow', 'id', 'expectedRevision', 'expectedLifecycleStatus'], additionalProperties: false }, { type: 'null' }] },
+            target: { anyOf: [{ type: 'object', properties: {
+              workflow: { type: 'string', enum: ['hotel', 'restaurant', 'excursion', 'logistics', 'itinerary'] },
+              id: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              expectedRevision: { anyOf: [{ type: 'integer', minimum: 0 }, { type: 'null' }] },
+              expectedLifecycleStatus: { type: 'string', enum: ['absent', 'active', 'paused'] },
+            }, required: ['workflow', 'id', 'expectedRevision', 'expectedLifecycleStatus'], additionalProperties: false }, { type: 'null' }] },
+            criteria: { type: 'object', additionalProperties: true },
+            destinationUpdate: { type: 'object', properties: {
+              action: { type: 'string', enum: ['set', 'compare', 'clear'] },
+              destinations: { type: 'array', items: { type: 'string' }, maxItems: 2 },
+            }, required: ['action', 'destinations'], additionalProperties: false },
+            workflow: { type: 'string', enum: ['hotel', 'restaurant', 'excursion', 'logistics'] },
+            workflowId: { type: 'string' }, expectedRevision: { type: 'integer', minimum: 0 },
+            fields: { type: 'object', additionalProperties: true },
+            formType: { type: 'string', enum: ['profile', 'hotel', 'restaurant', 'excursion', 'logistics', 'itinerary', 'excursion_booking', 'logistics_booking'] },
+            payloadDigest: { type: 'string' }, command: { type: 'object', additionalProperties: true },
+          },
+          required: ['action'], additionalProperties: false,
+        },
       },
       required: ['intent', 'parameters', 'missingFields', 'suggestedAction', 'confidence'],
       additionalProperties: true,
@@ -142,6 +186,8 @@ export class LLMServiceError extends Error {
       type?: string;
       code?: string;
       safeDetail?: string;
+      retryAfterMs?: number;
+      cooldown?: boolean;
     }
   ) {
     super(message);
@@ -156,6 +202,9 @@ export class LLMServiceError extends Error {
 export class LLMService {
   private config: LLMConfig;
   private readonly prompts = new PromptService();
+  /** Process-local provider backoff. The configured application singleton shares
+   * this across turns; it is deliberately not a second durable conversation state. */
+  private groqCooldownUntil = 0;
 
   constructor(config?: Partial<LLMConfig>) {
     this.config = {
@@ -197,21 +246,24 @@ export class LLMService {
     try {
       // Build the decision prompt
       const prompt = JSON.stringify(contextPackage);
-      let response: string;
-      try {
-        response = await this.callLLM(prompt, 'decision', systemInstructions);
-      } catch (error) {
-        // The Groq model occasionally returns HTTP 200 with no final content.
-        // No decision or external action exists yet, so one model-only retry is
-        // safe. Do not retry malformed or unauthorised proposals.
-        if (!(error instanceof LLMServiceError) || error.code !== 'EMPTY_RESPONSE' ||
-            this.config.provider !== 'groq') throw error;
-        console.warn('llm_empty_decision_retry', { provider: this.config.provider });
-        response = await this.callLLM(prompt, 'decision', systemInstructions);
-      }
+      const response = await this.callDecisionWithSafeRetry(prompt, systemInstructions);
 
       // Parse and validate the structured output
-      const decision = this.parseDecisionOutput(response);
+      let decision: LLMDecisionOutput;
+      try {
+        decision = this.parseDecisionOutput(response);
+      } catch (error) {
+        // A truncated/non-JSON model response has no side effects yet. Retry it
+        // once before returning a customer-facing failure. Contract-invalid
+        // semantic proposals remain fail-closed and are not retried here.
+        const invalidJson = error instanceof LLMServiceError && error.code === 'PARSE_ERROR' &&
+          error.providerDetails?.code === 'invalid_json';
+        if (!invalidJson) throw error;
+        console.warn('llm_decision_invalid_json_retry', { provider: this.config.provider,
+          stage: 'before_core_authorization', retryCount: 1 });
+        const retryResponse = await this.callDecisionWithSafeRetry(prompt, systemInstructions);
+        decision = this.parseDecisionOutput(retryResponse);
+      }
 
       // Log the decision for observability
       this.logDecision(contextPackage, decision);
@@ -227,6 +279,37 @@ export class LLMService {
         'DECISION_FAILED',
         true // Retryable
       );
+    }
+  }
+
+  private async callDecisionWithSafeRetry(prompt: string, systemInstructions?: string): Promise<string> {
+    try {
+      return await this.callLLM(prompt, 'decision', systemInstructions);
+    } catch (error) {
+      if (!(error instanceof LLMServiceError) || this.config.provider !== 'groq') throw error;
+      // No decision or external action exists yet, so a single model-only retry
+      // is safe for an empty response or a bounded provider cooldown. This also
+      // lets transient token-throughput limits recover without asking the
+      // traveller to resend the same turn. Never retry an unbounded or long
+      // quota/rate limit, and never retry after CORE has authorized an action.
+      if (error.code === 'EMPTY_RESPONSE') {
+        console.warn('llm_empty_decision_retry', { provider: this.config.provider });
+      } else if (error.code === 'PROVIDER_RATE_LIMITED' &&
+          error.providerDetails?.status === 429 &&
+          error.providerDetails.cooldown !== true &&
+          typeof error.providerDetails?.retryAfterMs === 'number' &&
+          error.providerDetails.retryAfterMs <= MAX_SAFE_DECISION_RETRY_AFTER_MS) {
+        console.warn('llm_bounded_rate_limit_retry', { provider: this.config.provider,
+          status: error.providerDetails.status,
+          retryAfterMs: error.providerDetails.retryAfterMs });
+        const delayMs = error.providerDetails.retryAfterMs + PROVIDER_COOLDOWN_MARGIN_MS;
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+      } else {
+        throw error;
+      }
+      return this.callLLM(prompt, 'decision', systemInstructions);
     }
   }
 
@@ -272,16 +355,6 @@ export class LLMService {
     }
   }
 
-  /** Structured extraction has its own instructions, separate from response wording. */
-  async extractHotelCriteria(data: {
-    context?: ContextPackage;
-    userMessage: string;
-    referenceDate: string;
-    alreadyExtracted: Record<string, unknown>;
-  }): Promise<string> {
-    return this.callLLM(JSON.stringify(data), 'hotel-extraction');
-  }
-
   // ==========================================================================
   // Private Helper Methods
   // ==========================================================================
@@ -316,6 +389,12 @@ export class LLMService {
    */
   private async callOpenAICompatible(prompt: string, mode: LLMPurpose, systemInstructions?: string): Promise<string> {
     const baseUrl = this.config.baseUrl ?? 'https://api.openai.com/v1';
+    if (this.config.provider === 'groq' && this.groqCooldownUntil > Date.now()) {
+      const retryAfterMs = this.groqCooldownUntil - Date.now();
+      throw new LLMServiceError('Model provider is temporarily rate limited',
+        'PROVIDER_RATE_LIMITED', true, { status: 429, type: 'rate_limit_error',
+          code: 'rate_limit_exceeded', safeDetail: 'rate limit exceeded', retryAfterMs, cooldown: true });
+    }
     // The configured GPT-OSS model intermittently fails Groq's JSON validators,
     // even for a one-string strict envelope. Disallow tools, request the JSON
     // decision in the existing prompt, then validate it with YANA's Zod contract.
@@ -372,16 +451,33 @@ export class LLMService {
       const type = safeProviderCode(providerError.type);
       const code = safeProviderCode(providerError.code);
       const safeDetail = safeProviderDetail(providerError.message);
-      const details = { status: response.status, type, code, safeDetail };
+      // Groq can report token exhaustion as HTTP 413 with the structured
+      // `tokens` / `rate_limit_exceeded` error. Treat the provider's explicit
+      // error code as authoritative instead of turning it into a permanent
+      // bad-request failure for the traveller.
+      const tokenRateLimit = code === 'rate_limit_exceeded' && type === 'tokens';
+      const providerRateLimited = response.status === 429 || tokenRateLimit;
+      const retryAfterMs = providerRateLimited
+        ? parseRetryAfterMs(response.headers.get('retry-after')) ?? (tokenRateLimit ? 5_000 : undefined)
+        : undefined;
+      if (providerRateLimited && this.config.provider === 'groq') {
+        // Providers occasionally omit Retry-After. A short local backoff still
+        // prevents every subsequent traveller turn from immediately consuming
+        // another request while avoiding an unbounded lockout.
+        const cooldownMs = retryAfterMs ?? 1_000;
+        this.groqCooldownUntil = Math.max(this.groqCooldownUntil, Date.now() + cooldownMs);
+      }
+      const details = { status: response.status, type, code, safeDetail,
+        ...(retryAfterMs === undefined ? {} : { retryAfterMs }) };
       console.error('llm_provider_request_failed', { provider: this.config.provider, ...details });
-      const category = response.status === 429 ? 'PROVIDER_RATE_LIMITED'
+      const category = providerRateLimited ? 'PROVIDER_RATE_LIMITED'
         : response.status >= 500 ? 'PROVIDER_UNAVAILABLE'
         : response.status === 401 || response.status === 403 ? 'PROVIDER_AUTH_FAILED'
         : code === 'tool_use_failed' ? 'PROVIDER_TOOL_USE_FAILED' : 'PROVIDER_BAD_REQUEST';
       throw new LLMServiceError(
         `Model provider request failed with ${response.status}`,
         category,
-        response.status >= 500 || response.status === 429,
+        response.status >= 500 || providerRateLimited,
         details
       );
     }
@@ -422,7 +518,18 @@ export class LLMService {
       // those as omitted while keeping action and schema validation strict.
       if (output && typeof output === 'object' && !Array.isArray(output)) {
         const candidate = output as Record<string, unknown>;
-        for (const key of ['clarificationQuestion', 'followUpQuestion', 'recommendedSchema', 'uiRecommendation', 'proposedAction', 'reasoning', 'intentConfidence']) {
+        const allowedFields = new Set([
+          'structuredOperation', 'contractVersion', 'responseText', 'knowledgeRequest', 'destinationUpdate',
+          'intent', 'parameters', 'intentConfidence', 'ambiguity', 'clarificationRequired',
+          'clarificationQuestion', 'followUpQuestion', 'fieldUpdates', 'memoryCandidates',
+          'missingFields', 'taskTransition', 'recommendedSchema', 'uiRecommendation', 'proposedAction',
+          'unresolvedQuestions', 'suggestedAction', 'confidence', 'reasoning',
+        ]);
+        // Provider models sometimes append explanatory keys outside the
+        // contract. They carry no authority and are ignored; declared fields
+        // remain strictly validated below.
+        for (const key of Object.keys(candidate)) if (!allowedFields.has(key)) delete candidate[key];
+        for (const key of ['clarificationQuestion', 'followUpQuestion', 'recommendedSchema', 'uiRecommendation', 'proposedAction', 'reasoning', 'intentConfidence', 'knowledgeRequest', 'destinationUpdate']) {
           if (candidate[key] === null) delete candidate[key];
         }
         if (candidate.followUpQuestion && typeof candidate.followUpQuestion === 'object' &&
@@ -467,7 +574,68 @@ export class LLMService {
           }
         }
       }
-      const parsed = decisionOutputSchema.parse(output);
+      let parsedResult = decisionOutputSchema.safeParse(output);
+      let invalidConfidence = false;
+      if (!parsedResult.success && output && typeof output === 'object' && !Array.isArray(output)) {
+        const candidate = output as Record<string, unknown>;
+        let discardedOptionalProposal = false;
+        const discardedOptionalFields: Array<{ field: string; code: string }> = [];
+        for (const issue of parsedResult.error.issues) {
+          const field = issue.path[0];
+          if (field === 'confidence') {
+            // Missing/invalid confidence must never authorize an operation.
+            // Zero routes through CORE's existing low-confidence clarification.
+            candidate.confidence = 0;
+            invalidConfidence = true;
+            delete candidate.intentConfidence;
+          } else if (field === 'intentConfidence') {
+            // This duplicates confidence and is not independently authoritative.
+            delete candidate.intentConfidence;
+          } else if (field === 'structuredOperation' || field === 'followUpQuestion') {
+            // Invalid optional proposals/metadata are dropped as a whole. In
+            // particular, malformed structured operations cannot reach CORE.
+            delete candidate[String(field)];
+            discardedOptionalProposal = true;
+            discardedOptionalFields.push({ field: String(field), code: issue.code });
+          } else {
+            // Required semantic fields and response content remain fail-closed.
+            throw parsedResult.error;
+          }
+        }
+        parsedResult = decisionOutputSchema.safeParse(candidate);
+        if (!parsedResult.success) throw parsedResult.error;
+        if (invalidConfidence) {
+          console.warn('llm_decision_invalid_confidence_rejected', {
+            provider: this.config.provider, reason: 'confidence_normalized_to_zero',
+          });
+        }
+        if (discardedOptionalProposal) {
+          console.warn('llm_optional_decision_metadata_discarded', {
+            provider: this.config.provider,
+            fields: [...new Map(discardedOptionalFields.map((item) =>
+              [`${item.field}:${item.code}`, item])).values()],
+          });
+        }
+        if (discardedOptionalFields.some(({ field }) => field === 'structuredOperation') &&
+            hasUncommittedOperationPromise(candidate.responseText)) {
+          // Never deliver an LLM acknowledgement that claims an operation is
+          // underway after its CORE-facing operation proposal failed schema
+          // validation. Keep the semantic turn recoverable as a clarification;
+          // only CORE/ControlPlane may authorize the corresponding operation.
+          candidate.responseText = undefined;
+          candidate.proposedAction = { name: 'none', arguments: {} };
+          candidate.suggestedAction = 'clarify';
+          candidate.clarificationRequired = true;
+          candidate.clarificationQuestion = safeUncommittedOperationQuestion(candidate.intent);
+          parsedResult = decisionOutputSchema.safeParse(candidate);
+          if (!parsedResult.success) throw parsedResult.error;
+          console.warn('llm_uncommitted_operation_claim_replaced', {
+            provider: this.config.provider,
+            intent: typeof candidate.intent === 'string' ? candidate.intent : 'unknown',
+          });
+        }
+      }
+      const parsed = parsedResult.success ? parsedResult.data : (() => { throw parsedResult.error; })();
 
       // Validate required fields
       if (!parsed.intent || typeof parsed.intent !== 'string') {
@@ -490,9 +658,12 @@ export class LLMService {
         throw new Error('Missing or invalid confidence field');
       }
 
-      return {
+      const normalized: LLMDecisionOutput = {
+        structuredOperation: parsed.structuredOperation,
         contractVersion: parsed.contractVersion,
         responseText: parsed.responseText,
+        knowledgeRequest: parsed.knowledgeRequest,
+        destinationUpdate: parsed.destinationUpdate,
         intent: parsed.intent,
         intentConfidence: parsed.intentConfidence ?? parsed.confidence,
         ambiguity: parsed.ambiguity,
@@ -512,17 +683,24 @@ export class LLMService {
         confidence: parsed.confidence,
         reasoning: parsed.reasoning,
       };
+      return normalized;
     } catch (error) {
+      const parseReason = error instanceof ZodError ? 'contract_validation'
+        : error instanceof SyntaxError ? 'invalid_json' : 'invalid_output';
       if (error instanceof ZodError) {
         console.error('llm_decision_contract_rejected', {
           provider: this.config.provider,
           issues: error.issues.map((issue) => ({ path: issue.path.join('.'), code: issue.code })),
         });
+      } else {
+        // Record only a bounded category; never log raw model output or user text.
+        console.warn('llm_decision_parse_failed', { provider: this.config.provider, reason: parseReason });
       }
       throw new LLMServiceError(
         `Failed to parse LLM decision output: ${error instanceof Error ? error.message : 'Unknown error'}`,
         'PARSE_ERROR',
-        false
+        false,
+        { type: 'response_parse', code: parseReason }
       );
     }
   }
@@ -561,7 +739,6 @@ export class LLMService {
    * Returns mock responses for testing
    */
   private getMockResponse(prompt: string, mode: LLMPurpose): string {
-    if (mode === 'hotel-extraction') return '{}';
     if (mode === 'decision') {
       return JSON.stringify({
         intent: 'search_hotels',
@@ -577,6 +754,19 @@ export class LLMService {
   }
 }
 
+function hasUncommittedOperationPromise(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  return /\b(?:i(?:['’]ll| will| am going to|['’]m going to)|we(?:['’]ll| will| are going to|['’]re going to))\s+(?:search|look for|find|check|show|open|start|create|submit|book|reserve|arrange)\b|\b(?:i|we)\s+(?:have already\s+)?(?:started|launched|submitted|booked|reserved|found)\s+(?:the\s+)?(?:search|request|booking|reservation|options)\b/i.test(value);
+}
+
+function safeUncommittedOperationQuestion(intent: unknown): string {
+  const label = typeof intent === 'string' && intent === 'search_hotels' ? 'hotel' :
+    typeof intent === 'string' && intent === 'search_restaurants' ? 'restaurant' :
+    typeof intent === 'string' && intent === 'search_excursions' ? 'activity' :
+    typeof intent === 'string' && intent === 'search_transport' ? 'transport' : 'travel';
+  return `I haven’t started a ${label} search yet because I couldn’t validate the request safely. Would you like to try again or clarify what you need?`;
+}
+
 function safeProviderCode(value: unknown): string | undefined {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(value) ? value : undefined;
 }
@@ -587,6 +777,15 @@ function safeProviderDetail(value: unknown): string | undefined {
   if (/failed to validate json/i.test(value)) return 'JSON validation failed';
   if (/rate limit/i.test(value)) return 'rate limit exceeded';
   return undefined;
+}
+
+function parseRetryAfterMs(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 60_000);
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return undefined;
+  return Math.max(0, Math.min(timestamp - Date.now(), 60_000));
 }
 
 function extractJsonResponse(response: string): string {

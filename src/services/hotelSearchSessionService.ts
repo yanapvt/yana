@@ -1,6 +1,8 @@
 import { validateCriteria, canonicalField, WORKFLOW_SCHEMA_VERSION } from '../orchestration/WorkflowDefinitions.js';
 import { PersistenceError } from '../storage/Persistence.js';
 import crypto from 'node:crypto';
+import type { PoolClient } from 'pg';
+import { consumeWorkflowMutationPermit, type WorkflowMutationPermit } from '../orchestration/DecisionEngine.js';
 import type { BasicProfileForm } from '../types/forms.js';
 import type { HotelBrowseResult } from './GooglePlacesHotelBrowsingService.js';
 import type { HotelSearchCriteria } from './HotelIntakeService.js';
@@ -16,6 +18,7 @@ import {
 } from '../storage/hotelSearchSessionRepository.js';
 import type { HotelRecheckReceipt } from './handoff/HotelRecheckReceiptService.js';
 import { logInfrastructureFallback } from './InfrastructureLog.js';
+import { retryTransientDatabaseRead } from '../db/transientReadRetry.js';
 
 export type HotelSearchState =
   | 'profile_required'
@@ -140,9 +143,9 @@ export class HotelSearchSessionService {
   async saveAwaitingPreferences(
     userId: string,
     criteria: HotelSearchCriteria,
-    options: SaveAwaitingPreferencesOptions = {}
+    options: SaveAwaitingPreferencesOptions = {}, transaction?: PoolClient
   ): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
-    const existing = await this.get(userId);
+    const existing = transaction ? await this.repository.findLatestActiveByUserId(userId, transaction) : await this.get(userId);
     const now = new Date();
     return this.save({
       ...this.baseSession(userId, now, existing),
@@ -162,7 +165,7 @@ export class HotelSearchSessionService {
       nextOffset: 0,
       selectedHotel: undefined,
       lastYanaMessageAt: now.toISOString(),
-    });
+    }, transaction);
   }
 
   async saveSearching(userId: string, criteria: HotelSearchCriteria): Promise<void> {
@@ -256,15 +259,43 @@ export class HotelSearchSessionService {
   }
 
   async pause(userId: string): Promise<void> {
-    const session = await this.get(userId);
-    if (!session || session.lifecycleStatus === 'paused') return;
-    await this.save({ ...session, lifecycleStatus: 'paused', updatedAt: new Date().toISOString() });
+    void userId;
+    throw new PersistenceError('conflict');
+  }
+
+  async pauseInTransaction(userId: string, id: string, revision: number, transaction: PoolClient, permit?: WorkflowMutationPermit): Promise<void> {
+    consumeWorkflowMutationPermit(permit, { userId, workflow: 'hotel', operation: 'pause', workflowId: id,
+      expectedRevision: revision, expectedLifecycleStatus: 'active' });
+    if (!(this.repository instanceof PostgresHotelSearchSessionRepository)) throw new PersistenceError();
+    const session = await this.repository.findLatestActiveByUserId(userId, transaction);
+    if (!session || session.id !== id || (session.revision ?? 0) !== revision || session.lifecycleStatus === 'paused') {
+      throw new PersistenceError('conflict');
+    }
+    await this.save({ ...session, lifecycleStatus: 'paused', updatedAt: new Date().toISOString() }, transaction);
+  }
+
+  async resumeInTransaction(userId: string, id: string, revision: number, transaction: PoolClient, permit?: WorkflowMutationPermit): Promise<void> {
+    consumeWorkflowMutationPermit(permit, { userId, workflow: 'hotel', operation: 'resume', workflowId: id,
+      expectedRevision: revision, expectedLifecycleStatus: 'paused' });
+    if (!(this.repository instanceof PostgresHotelSearchSessionRepository)) throw new PersistenceError();
+    const session = await this.repository.findLatestActiveByUserId(userId, transaction);
+    if (!session || session.id !== id || (session.revision ?? 0) !== revision || session.lifecycleStatus !== 'paused') throw new PersistenceError('conflict');
+    await this.save({ ...session, lifecycleStatus: 'active', updatedAt: new Date().toISOString() }, transaction);
+  }
+
+  async createDraftInTransaction(userId: string, criteria: HotelSearchCriteria, options: SaveAwaitingPreferencesOptions,
+    transaction: PoolClient, expected: { id: string; revision: number } | null, permit?: WorkflowMutationPermit): Promise<void> {
+    if (!(this.repository instanceof PostgresHotelSearchSessionRepository)) throw new PersistenceError();
+    const current = await this.repository.findLatestActiveByUserId(userId, transaction);
+    consumeWorkflowMutationPermit(permit, { userId, workflow: 'hotel', operation: 'create', workflowId: expected?.id ?? null,
+      expectedRevision: expected?.revision ?? null, expectedLifecycleStatus: expected ? (current?.lifecycleStatus ?? 'active') : 'absent' });
+    if (expected ? !current || current.id !== expected.id || (current.revision ?? 0) !== expected.revision : current !== null) throw new PersistenceError('conflict');
+    await this.saveAwaitingPreferences(userId, criteria, options, transaction);
   }
 
   async resume(userId: string): Promise<void> {
-    const session = await this.getAuthoritative(userId);
-    if (!session || session.lifecycleStatus !== 'paused') return;
-    await this.save({ ...session, lifecycleStatus: 'active', updatedAt: new Date().toISOString() });
+    void userId;
+    throw new PersistenceError('conflict');
   }
 
   async selectHotel(userId: string, displayNumber: number): Promise<SelectedHotel | null> {
@@ -364,19 +395,54 @@ export class HotelSearchSessionService {
 
   async getAuthoritative(userId: string): Promise<HotelSearchSession | null> {
     try {
-      return await this.repository.findLatestActiveByUserId(userId);
+      return await retryTransientDatabaseRead(() => this.repository.findLatestActiveByUserId(userId));
     }
     catch { throw new PersistenceError(); }
   }
 
+  async getAuthoritativeInTransaction(userId: string, transaction: PoolClient): Promise<HotelSearchSession | null> {
+    if (!(this.repository instanceof PostgresHotelSearchSessionRepository)) throw new PersistenceError();
+    return this.repository.findLatestActiveByUserId(userId, transaction);
+  }
+
   async applyCriteriaPatch(userId: string, expectedRevision: number, fields: Record<string, unknown>): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
-    const current = await this.repository.findLatestActiveByUserId(userId);
+    return this.applyCriteriaPatchInternal(userId, expectedRevision, fields);
+  }
+
+  async applyCriteriaPatchInTransaction(userId: string, expectedRevision: number, fields: Record<string, unknown>, transaction: PoolClient, permit?: WorkflowMutationPermit): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
+    consumeWorkflowMutationPermit(permit, { userId, workflow: 'hotel', operation: 'update', workflowId: (await this.repository.findLatestActiveByUserId(userId, transaction))?.id ?? null,
+      expectedRevision, expectedLifecycleStatus: 'active' });
+    if (!(this.repository instanceof PostgresHotelSearchSessionRepository)) throw new PersistenceError();
+    return this.applyCriteriaPatchInternal(userId, expectedRevision, fields, transaction);
+  }
+
+  async clearDestinationInTransaction(userId: string, expectedRevision: number, transaction: PoolClient, permit?: WorkflowMutationPermit): Promise<void> {
+    consumeWorkflowMutationPermit(permit, { userId, workflow: 'hotel', operation: 'update', workflowId: (await this.repository.findLatestActiveByUserId(userId, transaction))?.id ?? null,
+      expectedRevision, expectedLifecycleStatus: 'active' });
+    if (!(this.repository instanceof PostgresHotelSearchSessionRepository)) throw new PersistenceError();
+    const current = await this.repository.findLatestActiveByUserId(userId, transaction);
+    if (!current || (current.revision ?? 0) !== expectedRevision) throw new PersistenceError('conflict');
+    if (!Object.hasOwn(current.criteria, 'location')) return;
+    const { location: _removed, ...criteria } = current.criteria;
+    await this.save({ ...current, criteria, normalizedCriteria: criteria, state: 'awaiting_extra_preferences',
+      stage: 'awaiting_preferences', updatedAt: new Date().toISOString() }, transaction);
+  }
+
+  async invalidateAfterTransaction(userId: string): Promise<void> {
+    await this.store.deleteKey(this.getKey(userId));
+    await this.clearLegacyHotelIntakeState(userId);
+    const durable = await this.findDurableSession(userId);
+    if (durable) this.scheduleReminder(normalizeSession(durable));
+  }
+
+  private async applyCriteriaPatchInternal(userId: string, expectedRevision: number, fields: Record<string, unknown>, transaction?: PoolClient): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
+    const current = await this.repository.findLatestActiveByUserId(userId, transaction);
     if (!current || (current.revision ?? 0) !== expectedRevision) throw new PersistenceError('conflict');
     const patch = validateCriteria('hotel', fields);
     const criteria = { ...current.criteria, ...patch };
     validateCriteria('hotel', Object.fromEntries(Object.entries(criteria).filter(([key]) => canonicalField('hotel', key))));
     if (Object.entries(patch).every(([key, value]) => JSON.stringify(current.criteria[key as keyof typeof current.criteria]) === JSON.stringify(value))) return { status: 'durable' };
-    await this.save({ ...current, criteria, normalizedCriteria: criteria, state: 'awaiting_extra_preferences', stage: 'awaiting_preferences', updatedAt: new Date().toISOString() });
+    await this.save({ ...current, criteria, normalizedCriteria: criteria, state: 'awaiting_extra_preferences', stage: 'awaiting_preferences', updatedAt: new Date().toISOString() }, transaction);
     return { status: 'durable' };
   }
 
@@ -417,19 +483,23 @@ export class HotelSearchSessionService {
     }
   }
 
-  private async save(session: HotelSearchSession): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
+  private async save(session: HotelSearchSession, transaction?: PoolClient): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
     const expectedRevision = session.revision ?? 0;
     const normalized = this.withReminderSchedule(normalizeSession(session));
     normalized.revision = expectedRevision + 1;
     try {
-      await this.repository.upsert(normalized, expectedRevision);
+      if (transaction) {
+        if (!(this.repository instanceof PostgresHotelSearchSessionRepository)) throw new PersistenceError();
+        await this.repository.upsert(normalized, expectedRevision, transaction);
+      } else await this.repository.upsert(normalized, expectedRevision);
     } catch (error) {
       if (error instanceof PersistenceError) {
-        if (error.status === 'conflict') await this.store.deleteKey(this.getKey(session.whatsappUserId)).catch(() => false);
+        if (error.status === 'conflict' && !transaction) await this.store.deleteKey(this.getKey(session.whatsappUserId)).catch(() => false);
         throw error;
       }
       throw new PersistenceError();
     }
+    if (transaction) return { status: 'durable' };
     await this.clearLegacyHotelIntakeState(normalized.whatsappUserId);
     try { await this.store.setJson(this.getKey(normalized.whatsappUserId), normalized, HOTEL_SEARCH_SESSION_TTL_SECONDS); }
     catch { return { status: 'degraded', reason: 'Saved durably; active cache unavailable' }; }

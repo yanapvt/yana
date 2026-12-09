@@ -5,6 +5,7 @@
  */
 
 import { pool } from '../connection.js';
+import { UserRepository } from './UserRepository.js';
 import crypto from 'node:crypto';
 import { sanitizeConversationText } from '../../utils/contextPrivacy.js';
 
@@ -94,7 +95,11 @@ export class MessageRepository {
       await client.query('BEGIN');
       const phone = input.traveller.replace(/^whatsapp:/, '');
       const users = await client.query('SELECT user_id FROM users WHERE phone_number=$1 FOR UPDATE', [phone]);
-      const userId = users.rows[0]?.user_id;
+      let userId = users.rows[0]?.user_id;
+      if (!userId && /^\+[1-9]\d{7,14}$/.test(phone)) {
+        const phoneHash = crypto.createHash('sha256').update(phone).digest('hex');
+        userId = (await new UserRepository().createUserInTransaction(phone, phoneHash, client)).userId;
+      }
       if (!userId) { await client.query('COMMIT'); return 'absent'; }
       const hash = crypto.createHash('sha256').update(input.requestId).digest('hex').slice(0, 32);
       const correlation = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20)}`;

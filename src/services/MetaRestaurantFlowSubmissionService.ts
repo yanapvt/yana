@@ -2,7 +2,7 @@ import type { CanonicalConversationEvent, InboundMessage, InteractiveContent } f
 import type { RestaurantRequestForm } from '../types/forms.js';
 import { restaurantRequestFormSchema } from '../validation/formSchemas.js';
 import { getFormTokenService } from './formTokenService.js';
-import { getProfileService } from './profileService.js';
+import { getCanonicalMessageProcessor } from './CanonicalMessageProcessor.js';
 import { mapRestaurantRequestFormToCriteria } from './restaurantRequestMapper.js';
 import { getRestaurantSearchSessionService } from './restaurantSearchSessionService.js';
 import { getConversationControlPlane } from '../orchestration/ConversationControlPlane.js';
@@ -23,9 +23,14 @@ export async function handleMetaRestaurantFlowSubmission(
     return { handled: false };
   }
 
-  const event = acceptedEvent
-    ? validateCanonicalConversationEvent(acceptedEvent)
-    : await getConversationControlPlane().acceptEvent(createInboundConversationEvent(message, correlationId));
+  if (!acceptedEvent) {
+    return getCanonicalMessageProcessor().process(createInboundConversationEvent(message, correlationId),
+      event => handleMetaRestaurantFlowSubmission(message, correlationId, event));
+  }
+  // Validate the callback event, but keep its identity: the canonical
+  // processor binds one-use CORE authorization to this exact accepted event.
+  validateCanonicalConversationEvent(acceptedEvent);
+  const event = acceptedEvent;
   if (event.userId !== message.from || event.sourceEventId !== message.messageId ||
       event.correlationId !== correlationId || event.channel !== 'whatsapp_meta' ||
       event.eventType !== 'interactive' || event.metadata.interactionType !== 'flow_reply') {
@@ -38,6 +43,7 @@ export async function handleMetaRestaurantFlowSubmission(
     ? getFormTokenService().resolveToken(token, 'restaurant')
     : null;
   if (!tokenRecord || tokenRecord.userId !== message.from) {
+    await getConversationControlPlane().recordRejectedEvent(event);
     return {
       handled: true,
       reply: 'That dining form has expired or does not belong to this chat. Please ask me to open it again.',
@@ -49,12 +55,14 @@ export async function handleMetaRestaurantFlowSubmission(
   if (!current || !tokenRecord.workflowId || tokenRecord.workflowId !== current.id ||
       tokenRecord.workflowRevision !== current.revision || event.workflowId !== current.id ||
       event.expectedStateVersion !== current.revision) {
+    await getConversationControlPlane().recordRejectedEvent(event);
     return { handled: true,
       reply: 'That dining form is out of date. Please ask me to open it again so your latest details are preserved.' };
   }
 
   const parsed = restaurantRequestFormSchema.safeParse(response);
   if (!parsed.success) {
+    await getConversationControlPlane().recordRejectedEvent(event);
     return {
       handled: true,
       reply: 'I could not validate all dining details. Please reopen the form and check the required fields.',
@@ -63,12 +71,7 @@ export async function handleMetaRestaurantFlowSubmission(
 
   const form = parsed.data as RestaurantRequestForm;
   const criteria = mapRestaurantRequestFormToCriteria(form);
-  const reconciled = await getConversationControlPlane().reconcileFormSubmission(message.from, 'restaurant',
-    { ...criteria }, { id: current.id, revision: current.revision }, event);
-  const saved = await getProfileService().saveServiceRequest(message.from, 'restaurant', form, token);
-  await sessions.saveAwaitingPreferences(message.from, reconciled.collectedFields, {
-    restaurantFormResponseId: saved.id,
-  });
+  await getConversationControlPlane().commitSearchForm(event, 'restaurant', form, { ...criteria }, token!);
   getFormTokenService().consumeToken(token!, 'restaurant');
 
   return {

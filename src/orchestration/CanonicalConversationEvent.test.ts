@@ -19,6 +19,7 @@ const loader = new ActiveConversationStateLoader({
     schema: 'plan_itinerary', fields: {}, requiredFields: [], updatedAt: '2026-11-01T10:00:00.000Z' }),
 });
 const checkpoints = new JourneyEventCheckpointService({
+  receive: async (checkpoint) => ({ eventId: checkpoint.eventId, status: 'received', inserted: true, claimId: '00000000-0000-4000-8000-000000000001' }),
   saveAccepted: async () => undefined, findByUserId: async () => null,
 }, { setJson: async () => undefined } as any);
 const control = new ConversationControlPlane({ stateLoader: loader, checkpoints });

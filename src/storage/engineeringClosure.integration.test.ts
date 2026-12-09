@@ -24,6 +24,7 @@ import { PostgresTravellerMemoryRepository } from './travellerMemoryRepository.j
 import { relevantMemories } from '../orchestration/TravellerMemory.js';
 import { WorkflowExecutorRegistry } from '../orchestration/WorkflowExecutorRegistry.js';
 import { integrationSafetyErrors } from '../../scripts/integration-safety.js';
+import { setWorkflowLifecycleFixture } from '../tests/fixtures/workflowLifecycle.js';
 
 // Real production repositories, cache and lifecycle methods; faults injected
 // only at the targeted write/resume boundary. Never call a provider or outbound.
@@ -78,13 +79,21 @@ describe('engineering closure real persistence', () => {
     initProfileService({getProfile:async()=>({userId:user,form:{preferredName:'Fixture'},createdAt:new Date(),updatedAt:new Date()})} as any);
     initProfileGate({check:async()=>({complete:true})} as any);
     const sessions=flow==='hotel'?hotel:restaurant;
-    if(flow==='restaurant') await hotel.pause(user);
+    if(flow==='restaurant') await setWorkflowLifecycleFixture(hotel, user, 'paused');
     await sessions.saveAwaitingPreferences(user,{location:'Kandy',guests:2,...(flow==='hotel'?{checkinDate:'2026-12-10',checkoutDate:'2026-12-12'}:{})});
-    initConversationControlPlane(new ConversationControlPlane({interpretingOrchestrator:new Orchestrator({llmInterpreter:{interpret:async(_p,ctx)=>({
-      role:ctx.message.text==='Pool please'?'change_existing_criteria':'new_intent',intent:flow==='hotel'?'hotel_search':'restaurant_search',confidence:.99,
-      entities:ctx.message.text==='Pool please'?{additionalPreferences:'Pool'}:{},
-      suggestedAction:ctx.message.text==='Pool please'?'none':'execute_tool',
-      proposedAction:{name:ctx.message.text==='Pool please'?'none':'search',arguments:{}},responseText:'Understood.'})}})}));
+    initConversationControlPlane(new ConversationControlPlane({interpretingOrchestrator:new Orchestrator({llmInterpreter:{interpret:async(_p,ctx)=>{
+      const intent=flow==='hotel'?'hotel_search':'restaurant_search';
+      const updating=ctx.message.text==='Pool please';
+      const fields={...(ctx.activeSession?.collectedFields??{}),...(updating?{additionalPreferences:'Pool'}:{})};
+      const source=ctx.activeSession?{workflow:flow,id:ctx.activeSession.id!,expectedRevision:ctx.activeSession.revision!,
+        expectedLifecycleStatus:ctx.activeSession.lifecycleStatus??'active'}:null;
+      const structuredOperation=updating&&ctx.activeSession?{action:'workflow_transition' as const,operation:'update' as const,intent,
+        source,target:{...source},criteria:fields}:undefined;
+      return {role:updating?'change_existing_criteria':'new_intent',intent,confidence:.99,
+        entities:updating?{additionalPreferences:'Pool'}:{},suggestedAction:updating?'none':'execute_tool',
+        taskTransition:updating?'continue':'none',...(structuredOperation?{structuredOperation}:{}),
+        proposedAction:{name:updating?'none':'search',arguments:{}},responseText:'Understood.'};
+    }}})}));
     const service=flow==='hotel'?getHotelSearchFlowService():getRestaurantSearchFlowService();
     const search=vi.spyOn(service,'handleBrowseSearch').mockResolvedValue({status:'provider_not_connected',criteria:{location:'Kandy'},reply:'Synthetic no results'} as any);
     const outbound=getTwilioOutboundService();
@@ -105,12 +114,12 @@ describe('engineering closure real persistence', () => {
     expect((await pool.query(`SELECT m.content->>'text' AS text FROM messages m JOIN users u ON u.user_id=m.user_id WHERE u.phone_number=$1 AND m.role='user'`,[phone])).rows.map(r=>r.text)).toContain('Pool please');
   });
   it.each([
-    ['I want to book an excursion.', 'switch', {}, 'Colombo'],
-    ["Let's continue the excursion booking.", 'resume', {}, 'Kandy'],
-    ["Let's continue the excursion booking in Galle.", 'resume', {destination:'Galle'}, 'Galle'],
-  ] as const)('distinguishes fresh switch and saved resume: %s',async(text,taskTransition,entities,destination)=>{
+    ['I want to book an excursion.', 'switch', {}],
+    ["Let's continue the excursion booking.", 'resume', {}],
+    ["Let's continue the excursion booking in Galle.", 'resume', {destination:'Galle'}],
+  ] as const)('rejects event-less switch/resume proposals: %s',async(text,taskTransition,entities)=>{
     await excursion.saveAwaitingPreferences(user,{destination:'Kandy',additionalPreferences:'Historical excursion preference'});
-    await excursion.pause(user);
+    await setWorkflowLifecycleFixture(excursion, user, 'paused');
     await hotel.saveAwaitingPreferences(user,{location:'Colombo',additionalPreferences:'Private hotel preference',guests:4});
     const saved=(await excursion.getAuthoritative(user))!;
     const state=await loader.loadWithPaused(user);
@@ -121,19 +130,12 @@ describe('engineering closure real persistence', () => {
     expect(plan.decision.transitionMode).toBe(taskTransition==='resume'?'resume':undefined);
     const executor=new WorkflowExecutorRegistry<undefined>();const provider=vi.fn();executor.register('excursion',provider);
     await executor.execute(plan,undefined);expect(provider).not.toHaveBeenCalled();
-    const active=await control.transitionToDraft(user,plan,text);
-    await cache.deleteKey(`excursion-search:${user}`);
+    await expect(control.transitionToDraftForEventlessCompatibility(user,plan,text,{event:undefined}))
+      .rejects.toMatchObject({code:'INVALID_WORKFLOW_OUTPUT'});
     const actual=(await excursion.getAuthoritative(user))!;
-    expect(actual.criteria.destination).toBe(destination);
-    expect(actual.criteria.additionalPreferences).not.toBe('Private hotel preference');
-    expect(actual.revision).toBeGreaterThan(saved.revision!);
-    expect(active.revision).toBe(actual.revision);
-    expect((await loader.load(user))?.id).toBe(actual.id);
-    expect((await hotel.getAuthoritative(user))?.lifecycleStatus).toBe('paused');
-    if(taskTransition==='resume') {
-      expect(actual.id).toBe(saved.id);
-      expect(actual.criteria.additionalPreferences).toBe('Historical excursion preference');
-    }
+    expect(actual).toMatchObject({id:saved.id,revision:saved.revision,lifecycleStatus:'paused',criteria:saved.criteria});
+    expect((await hotel.getAuthoritative(user))?.lifecycleStatus).toBe('active');
+    expect((await loader.load(user))?.flow).toBe('hotel');
     expect((await pool.query('SELECT count(*)::int AS n FROM traveller_memories tm JOIN users u ON u.user_id=tm.user_id WHERE u.phone_number=$1',[phone])).rows[0].n).toBe(0);
   });
   it('preserves explicit revision-checked profile updates separately from historical memory proposals',async()=>{
@@ -160,7 +162,10 @@ describe('engineering closure real persistence', () => {
     initProfileService({getProfile:async()=>({userId:user,form:{preferredName:'Fixture'},createdAt:new Date(),updatedAt:new Date()})} as any);
     initProfileGate({check:async()=>({complete:true})} as any);
     initConversationControlPlane(new ConversationControlPlane({interpretingOrchestrator:new Orchestrator({llmInterpreter:{interpret:async(_prompt,ctx)=>ctx.message.text.includes('restaurants')
-      ? {role:'new_intent',intent:'restaurant_search',entities:{location:'Colombo'},confidence:.99,taskTransition:'switch',suggestedAction:'none',proposedAction:{name:'none',arguments:{}},responseText:'Restaurants in Colombo.'}
+      ? {role:'new_intent',intent:'restaurant_search',entities:{location:'Colombo'},confidence:.99,taskTransition:'switch',suggestedAction:'none',proposedAction:{name:'none',arguments:{}},responseText:'Restaurants in Colombo.',
+        structuredOperation:{action:'workflow_transition',operation:'switch',intent:'restaurant_search',
+          source:{workflow:'hotel',id:ctx.activeSession!.id!,expectedRevision:ctx.activeSession!.revision!,expectedLifecycleStatus:ctx.activeSession!.lifecycleStatus??'active'},
+          target:{workflow:'restaurant',id:null,expectedRevision:null,expectedLifecycleStatus:'absent'},criteria:{location:'Colombo'}}}
       : {role:'new_intent',intent:'hotel_search',entities:{},confidence:.99,suggestedAction:'execute_tool',proposedAction:{name:'search',arguments:{}},responseText:'Searching hotels.'}}})}));
     let release!: (value:any)=>void;
     const pending=new Promise<any>(resolve=>{release=resolve;});
@@ -187,28 +192,28 @@ describe('engineering closure real persistence', () => {
     expect((await hotel.getAuthoritative(user))?.lifecycleStatus).toBe('paused');
   });
   it.each(['restaurant','excursion'] as const)('persists hotel to %s and reloads the authoritative active workflow',async flow => {
-    const result=await control.transitionToDraft(user,await switchPlan(flow),'explicit service switch');
-    expect(result.flow).toBe(flow);
-    expect((await hotel.getAuthoritative(user))?.lifecycleStatus).toBe('paused');
-    await cache.deleteKey(`${flow}-search:${user}`);
-    const reloaded=await loader.load(user);
-    expect(reloaded?.flow).toBe(flow);
-    expect(reloaded?.id).toBe(result.id);
-    expect(reloaded?.collectedFields).toMatchObject(flow==='restaurant'?{location:'Colombo'}:{destination:'Kandy'});
+    await expect(control.transitionToDraftForEventlessCompatibility(user,await switchPlan(flow),'explicit service switch',{event:undefined}))
+      .rejects.toMatchObject({code:'INVALID_WORKFLOW_OUTPUT'});
+    expect((await hotel.getAuthoritative(user))?.lifecycleStatus).toBe('active');
+    expect(await restaurant.getAuthoritative(user)).toBeNull();
+    expect(await excursion.getAuthoritative(user)).toBeNull();
   });
-  it('propagates a target write failure and durably resumes the original hotel',async () => {
+  it('does not reach a lifecycle writer through event-less compatibility',async () => {
     vi.spyOn(restaurant,'saveAwaitingPreferences').mockRejectedValueOnce(new Error('injected target write failure'));
-    await expect(control.transitionToDraft(user,await switchPlan('restaurant'),'switch')).rejects.toThrow('injected target write failure');
-    await cache.deleteKey(`hotel-search:${user}`);
-    expect((await loader.load(user))?.flow).toBe('hotel');
+    await expect(control.transitionToDraftForEventlessCompatibility(user,await switchPlan('restaurant'),'switch',{event:undefined}))
+      .rejects.toMatchObject({code:'INVALID_WORKFLOW_OUTPUT'});
+    expect((restaurant.saveAwaitingPreferences as any).mock.calls).toHaveLength(0);
+    expect((await hotel.getAuthoritative(user))?.lifecycleStatus).toBe('active');
     expect(await restaurant.getAuthoritative(user)).toBeNull();
   });
-  it('reports failed compensation without claiming an active target',async () => {
+  it('does not attempt compensation for an unauthorized event-less transition',async () => {
     vi.spyOn(restaurant,'saveAwaitingPreferences').mockRejectedValueOnce(new Error('injected target write failure'));
     vi.spyOn(hotel,'resume').mockRejectedValueOnce(new Error('injected resume failure'));
-    await expect(control.transitionToDraft(user,await switchPlan('restaurant'),'switch')).rejects.toMatchObject({code:'CONTEXT_UNAVAILABLE'});
-    expect(await loader.load(user)).toBeNull();
-    expect((await hotel.getAuthoritative(user))?.lifecycleStatus).toBe('paused');
+    await expect(control.transitionToDraftForEventlessCompatibility(user,await switchPlan('restaurant'),'switch',{event:undefined}))
+      .rejects.toMatchObject({code:'INVALID_WORKFLOW_OUTPUT'});
+    expect((hotel.resume as any).mock.calls).toHaveLength(0);
+    expect((await loader.load(user))?.flow).toBe('hotel');
+    expect((await hotel.getAuthoritative(user))?.lifecycleStatus).toBe('active');
     expect(await restaurant.getAuthoritative(user)).toBeNull();
   });
   it('accepts one canonical event and rejects its duplicate before a second operation',async () => {
@@ -220,20 +225,17 @@ describe('engineering closure real persistence', () => {
     expect((await pool.query('SELECT count(*)::int AS n FROM journey_inbound_events WHERE user_key=$1',[user])).rows[0].n).toBe(1);
   });
   it('persists restaurant preferences without running a provider and rejects a stale revision',async () => {
-    await control.transitionToDraft(user,await switchPlan('restaurant'),'switch');
-    const draft=(await restaurant.getAuthoritative(user))!;
-    await restaurant.applyCriteriaPatch(user,draft.revision,{cuisine:'Seafood'});
-    await cache.deleteKey(`restaurant-search:${user}`);
-    expect((await restaurant.getAuthoritative(user))?.criteria).toMatchObject({location:'Colombo',cuisine:'Seafood'});
-    await expect(restaurant.applyCriteriaPatch(user,draft.revision,{location:'Galle'})).rejects.toThrow();
-    expect((await restaurant.getAuthoritative(user))?.criteria.location).toBe('Colombo');
+    await expect(control.transitionToDraftForEventlessCompatibility(user,await switchPlan('restaurant'),'switch',{event:undefined}))
+      .rejects.toMatchObject({code:'INVALID_WORKFLOW_OUTPUT'});
+    expect(await restaurant.getAuthoritative(user)).toBeNull();
+    expect((await hotel.getAuthoritative(user))?.lifecycleStatus).toBe('active');
   });
   it('resumes the explicitly selected paused workflow using durable state',async () => {
-    await control.transitionToDraft(user,await switchPlan('excursion'),'switch');
-    await excursion.pause(user); await hotel.resume(user);
-    await cache.deleteKey(`hotel-search:${user}`);
-    expect((await loader.load(user))?.collectedFields).toMatchObject({location:'Galle',guests:2});
-    expect((await excursion.getAuthoritative(user))?.lifecycleStatus).toBe('paused');
+    await expect(control.transitionToDraftForEventlessCompatibility(user,await switchPlan('excursion'),'switch',{event:undefined}))
+      .rejects.toMatchObject({code:'INVALID_WORKFLOW_OUTPUT'});
+    expect((await loader.load(user))?.flow).toBe('hotel');
+    expect((await hotel.getAuthoritative(user))?.lifecycleStatus).toBe('active');
+    expect(await excursion.getAuthoritative(user)).toBeNull();
   });
 
   it('runs private production adapters through the owning factory registry and injected vertical services', async () => {

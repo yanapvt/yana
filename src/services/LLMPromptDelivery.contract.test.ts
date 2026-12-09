@@ -132,33 +132,14 @@ describe('production prompt delivery to the actual HTTP transport', () => {
     expect(result.text).toBe(reply);
   });
 
-  it('delivers a JSON extraction contract through real HotelIntakeService and its feature flag', async () => {
+  it('does not expose a second hotel-extraction LLM path through the legacy intake adapter', async () => {
     vi.stubEnv('HOTEL_INTAKE_LLM_EXTRACTION_ENABLED', 'true');
     vi.stubEnv('LLM_API_KEY', 'fixture-key');
-    reply = '{"boardBasis":"bnb"}';
     const marker = 'hotel in Galle tomorrow for 2 guests, extraction-fixture';
     const result = await new HotelIntakeService(new Date('2026-10-21T00:00:00Z')).handleMessage(
       marker, { whatsappNumber: 'extraction-fixture' }
     );
-    const data = assertBoundary('hotel-extraction', marker);
-    expect(requests).toHaveLength(1);
-    expect(requests[0].messages[0].content).toContain('Return JSON only, no prose');
-    expect(requests[0].messages[0].content).not.toContain('Return concise WhatsApp-ready text only');
-    expect(data.referenceDate).toBe('2026-10-21');
-    expect(data.alreadyExtracted).toMatchObject({ location: 'Galle', guests: 2 });
-    expect(result.handled).toBe(true);
-  });
-
-  it('keeps extraction disabled by default and falls back on provider failure', async () => {
-    vi.stubEnv('HOTEL_INTAKE_LLM_EXTRACTION_ENABLED', 'false');
-    await new HotelIntakeService().handleMessage('hotel in Galle', { whatsappNumber: 'disabled-fixture' });
+    expect(result).toEqual({ handled: false });
     expect(requests).toHaveLength(0);
-    vi.stubEnv('HOTEL_INTAKE_LLM_EXTRACTION_ENABLED', 'true');
-    vi.stubEnv('LLM_API_KEY', 'fixture-key');
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('fixture unavailable')));
-    const result = await new HotelIntakeService().handleMessage('hotel in Kandy', { whatsappNumber: 'failure-fixture' });
-    expect(result.handled).toBe(true);
-    expect(result.reply).toContain('Kandy');
-    expect(result.reply).not.toContain('fixture unavailable');
   });
 });

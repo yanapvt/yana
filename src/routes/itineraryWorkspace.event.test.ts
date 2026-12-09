@@ -7,11 +7,13 @@ import { FormTokenService, initFormTokenService } from '../services/formTokenSer
 const mocks = vi.hoisted(() => ({
   acceptEvent: vi.fn(), getWorkspace: vi.fn(), updateWorkspaceState: vi.fn(),
   createOrUpdateWorkspace: vi.fn(), getAuthoritative: vi.fn(), apply: vi.fn(),
-  interpret: vi.fn(), lock: vi.fn(),
+  interpret: vi.fn(), lock: vi.fn(), commitItineraryEdit: vi.fn(), authorizeDeterministicUiAction: vi.fn(),
 }));
 vi.mock('../orchestration/ConversationControlPlane.js', () => ({
   getConversationControlPlane: () => ({ acceptEvent: mocks.acceptEvent,
-    interpretCanonicalEvent: mocks.interpret, interpret: mocks.interpret }),
+    interpretCanonicalEvent: mocks.interpret, interpret: mocks.interpret,
+    authorizeDeterministicUiAction: mocks.authorizeDeterministicUiAction,
+    commitItineraryEdit: mocks.commitItineraryEdit }),
 }));
 vi.mock('../services/WorkflowLockService.js', () => ({
   withWorkflowLock: (userId: string, operation: () => Promise<unknown>) => mocks.lock(userId, operation),
@@ -57,7 +59,10 @@ describe('itinerary website event adapter', () => {
     mocks.createOrUpdateWorkspace.mockResolvedValue({ ...workspace, currentVersion: 5 });
     mocks.getAuthoritative.mockResolvedValue({ id: 'trip-1', revision: 4, itinerary });
     mocks.apply.mockResolvedValue({ itinerary, criteria: workspace.criteria });
+    mocks.commitItineraryEdit.mockResolvedValue({ revision: 5 });
     mocks.acceptEvent.mockImplementation(async (event) => event);
+    mocks.authorizeDeterministicUiAction.mockImplementation(async (event) =>
+      event.channel === 'website_ui' && event.eventType === 'ui_selection' && event.payload.action === 'select_day');
     mocks.lock.mockImplementation(async (_userId, operation) => operation());
     mocks.interpret.mockResolvedValue({ interpretation: { responseText: 'Which day and part of the plan should I change?' } });
   });
@@ -78,7 +83,8 @@ describe('itinerary website event adapter', () => {
     }));
     expect(mocks.updateWorkspaceState).toHaveBeenCalledOnce();
     expect(mocks.lock).toHaveBeenCalledWith(userId, expect.any(Function));
-    expect(mocks.interpret).toHaveBeenCalledOnce();
+    expect(mocks.interpret).not.toHaveBeenCalled();
+    expect(mocks.authorizeDeterministicUiAction).toHaveBeenCalledOnce();
   });
 
   it('sends a validated edit action through the same boundary before applying it', async () => {
@@ -94,9 +100,24 @@ describe('itinerary website event adapter', () => {
     expect(mocks.acceptEvent).toHaveBeenCalledWith(expect.objectContaining({
       channel: 'website_ui', eventType: 'ui_action', payload: { action: 'edit_itinerary', command },
     }));
-    expect(mocks.apply).toHaveBeenCalledWith(userId, command);
+    expect(mocks.commitItineraryEdit).toHaveBeenCalledWith(expect.objectContaining({ userId,
+      payload: { action: 'edit_itinerary', command } }));
     expect(mocks.lock).toHaveBeenCalledWith(userId, expect.any(Function));
     expect(mocks.interpret).toHaveBeenCalledOnce();
+  });
+
+  it('reports a committed edit when the post-commit workspace cache is unavailable', async () => {
+    const token = tokens.createToken(userId, 'itinerary');
+    tokens.bindRevision(token, 'itinerary', workspace.currentVersion, workspace.tripId);
+    const csrf = tokens.createCsrfToken(token, 'itinerary');
+    mocks.updateWorkspaceState.mockRejectedValueOnce(new Error('cache unavailable'));
+    const command = { version: '1.0', tripId: 'trip-1', expectedRevision: 4,
+      day: 2, operation: 'replace', target: 'afternoon', value: 'Visit a fort' };
+    const response = await fetch(`${origin}/itinerary/share-token-1/edit`, { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ command, expectedRevision: 4, _formToken: token, _csrf: csrf }) });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, currentVersion: 5 });
   });
 
   it('reuses the canonical reasoning result to clarify an ambiguous website edit without changing state', async () => {

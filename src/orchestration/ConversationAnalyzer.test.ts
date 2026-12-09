@@ -24,6 +24,22 @@ describe('ConversationAnalyzer', () => {
     expect(fieldQuestionPurpose('Which area would you prefer for dining?')).toMatchObject({
       flow: 'restaurant', expectedAnswerType: 'location',
     });
+    expect(fieldQuestionPurpose('Which part of Sri Lanka would you like to celebrate in?'))
+      .toMatchObject({ expectedAnswerType: 'location' });
+  });
+  it('treats pickup time as a time question, not an ambiguous location question', () => {
+    expect(fieldQuestionPurpose('What pickup time should I use?')).toMatchObject({
+      expectedAnswerType: 'time', flow: 'none',
+    });
+    expect(fieldQuestionPurpose('What pickup time should I use?')?.ambiguous).toBeUndefined();
+  });
+  it('uses an exact delivered follow-up clause when the reply combines it with another service mention', () => {
+    expect(fieldQuestionPurpose('I’ll keep Wildish Restaurant as your destination. Where should the driver pick you up?', {
+      text: 'Where should the driver pick you up?', expectedAnswerType: 'location',
+    })).toMatchObject({ flow: 'logistics', expectedAnswerType: 'location' });
+    expect(fieldQuestionPurpose('I’ll keep Wildish Restaurant in mind. Which area for the restaurant or ride?', {
+      text: 'Which hotel area would you prefer?', expectedAnswerType: 'location',
+    })).toMatchObject({ ambiguous: true });
   });
   it.each([
     ['Which neighbourhood would you prefer for your stay?', 'hotel', 'location'],
@@ -81,6 +97,20 @@ describe('ConversationAnalyzer', () => {
     expect(result.role).not.toBe('answer_to_current_question');
     expect(result.entities).not.toHaveProperty('location');
     expect(result.shouldUseLLM).toBe(true);
+  });
+  it('treats a cab booking request as a new transport intention during an excursion preference question', () => {
+    const current = context('I need to book a cab');
+    current.conversationTopic = 'excursion';
+    current.activeSession = { flow: 'excursion', id: 'active-excursion', revision: 1,
+      state: 'collecting_required_details', collectedFields: { destination: 'Colombo' },
+      requiredFields: ['destination'], missingFields: [] };
+    current.pendingQuestion = { text: 'What kind of activity interests you?',
+      expectedAnswerType: 'preference', workflowId: 'active-excursion' };
+
+    const result = new ConversationAnalyzer().analyze(current);
+
+    expect(result).toMatchObject({ role: 'new_intent', intent: 'logistics_request', targetFlow: 'logistics' });
+    expect(result.entities).not.toHaveProperty('additionalPreferences');
   });
 
   it.each([

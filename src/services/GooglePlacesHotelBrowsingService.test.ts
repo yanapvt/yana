@@ -83,4 +83,44 @@ describe('GooglePlacesHotelBrowsingService', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('keeps hotel candidates inside the requested locality', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({ places: [
+        { id: 'bali', displayName: { text: 'Lakeview Hotel & Restaurant' },
+          formattedAddress: 'Jl. Raya Penelokan, Kedisan, Bali 80652, Indonesia' },
+        { id: 'negombo', displayName: { text: 'Lake View Resort' },
+          formattedAddress: 'No 225/1, Negombo, Sri Lanka' },
+        { id: 'akuressa', displayName: { text: 'The Lake Hotel and Resort' },
+          formattedAddress: 'Akuressa - Kamburupitiya Rd, Lenabatuwa, Sri Lanka' },
+        { id: 'colombo', displayName: { text: 'Colombo Lake Hotel' },
+          formattedAddress: 'Lotus Road, Colombo 00100, Sri Lanka' },
+      ] }),
+    } as Response);
+
+    const service = new GooglePlacesHotelBrowsingService({ apiKey: 'test-google-key' });
+    const response = await service.searchHotels({ location: 'Colombo' });
+
+    expect(response.results.map((result) => result.id)).toEqual(['colombo']);
+    expect(response.locationMismatch).toBe(false);
+  });
+
+  it('returns no unrelated candidates when the requested location cannot be verified', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({ places: [
+        { id: 'bali', displayName: { text: 'Lakeview Hotel' },
+          formattedAddress: 'Kedisan, Bali, Indonesia' },
+        { id: 'negombo', displayName: { text: 'Lake View Resort' },
+          formattedAddress: 'Negombo, Sri Lanka' },
+      ] }),
+    } as Response);
+
+    const service = new GooglePlacesHotelBrowsingService({ apiKey: 'test-google-key' });
+    const response = await service.searchHotels({ location: 'Kalambo' });
+
+    expect(response.results).toEqual([]);
+    expect(response.locationMismatch).toBe(true);
+  });
+
 });

@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { DecisionEngine } from './DecisionEngine.js';
+import { ConversationAnalyzer } from './ConversationAnalyzer.js';
+import { isInformationalRequest } from './MutationAuthority.js';
 import { requiredFieldsForAction } from './WorkflowDefinitions.js';
 import type { ConversationAnalysis, OrchestrationContext } from './Orchestrator.js';
+import { createWebsiteConversationEvent } from './CanonicalConversationEvent.js';
 
 function context(): OrchestrationContext {
   return {
@@ -26,6 +30,316 @@ function context(): OrchestrationContext {
 }
 
 describe('DecisionEngine', () => {
+  it('keeps a general answer follow-up in conversation without switching an active workflow', () => {
+    const current = context();
+    current.activeSession = { ...current.activeSession!, flow: 'itinerary', id: 'active-itinerary', revision: 2 };
+    current.message.text = 'I am looking for a restaurant, not a hotel';
+    const decision = { action: 'answer_general_question' as const, intent: 'general_inquiry',
+      targetFlow: 'none' as const, confidence: .96, entities: {}, missingFields: [],
+      reason: 'Answer within Explore.' };
+
+    expect(new DecisionEngine().validateResponseQuestion({ context: current,
+      analysis: { role: 'new_intent', intent: 'general_inquiry', targetFlow: 'none', entities: {},
+        confidence: .96, rawText: current.message.text, shouldUseLLM: true } }, decision,
+      'Which town or area are you interested in?')).toEqual(decision);
+  });
+
+  it('authorizes a new form at revision zero while keeping the persisted absent-workflow claim null', () => {
+    const current = context();
+    current.activeSession = undefined;
+    current.pausedSessions = [];
+    const fields = { destination: 'Ella' };
+    const event = createWebsiteConversationEvent({ sourceEventId: 'new-hotel-form', correlationId: 'form-test',
+      userId: current.userId, channel: 'website_form', eventType: 'form_submission', workflowId: undefined,
+      expectedStateVersion: 0, payload: { formType: 'hotel', fields } });
+    const core = new DecisionEngine();
+    const decision = core.decideStructuredForm(event, {
+      context: current,
+      interpretation: { role: 'new_intent', intent: 'hotel_search', entities: {}, confidence: .99,
+        proposedAction: { name: 'none', arguments: {} }, structuredOperation: { action: 'submit_form',
+          formType: 'hotel', workflowId: null, expectedRevision: 0,
+          payloadDigest: createHash('sha256').update(JSON.stringify(fields)).digest('hex') } },
+      decision: { action: 'send_form', intent: 'hotel_search', targetFlow: 'hotel', confidence: .99,
+        entities: {}, missingFields: [], reason: 'validated form submission' },
+    });
+
+    expect(decision.outcome).toBe('authorized');
+    expect(() => core.issueWorkflowMutationPermit(decision, { userId: current.userId, workflow: 'hotel',
+      operation: 'create', workflowId: null, expectedRevision: null, expectedLifecycleStatus: 'absent' })).not.toThrow();
+  });
+
+  it('does not transfer the previous workflow location when the traveller clears the destination', () => {
+    const current = context();
+    current.message.text = 'Clear the destination and switch to excursions.';
+    const decision = new DecisionEngine().decide({ context: current,
+      analysis: { role: 'new_intent', intent: 'excursion_search', targetFlow: 'excursion', entities: {},
+        confidence: .99, rawText: current.message.text, shouldUseLLM: true },
+      interpretation: { role: 'new_intent', intent: 'excursion_search', entities: {}, confidence: .99,
+        taskTransition: 'switch', suggestedAction: 'none', destinationUpdate: { action: 'clear', destinations: [] } } });
+    expect(decision.action).toBe('switch_flow');
+    expect(decision.entities).not.toHaveProperty('destination');
+    expect(decision.sessionPatch?.collectedFields).not.toHaveProperty('destination');
+  });
+  it('answers a short informational detour without consuming the pending restaurant question', () => {
+    const current = context();
+    current.conversationTopic = 'restaurant';
+    current.pendingQuestion = { text: 'How many guests?', expectedAnswerType: 'guests' };
+    current.message.text = 'Tell me about Colombo';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    expect(analysis.pendingAnswerMismatch).toBe(true);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'question_or_faq', intent: 'general_inquiry',
+        entities: {}, confidence: 0.95, responseText: 'Colombo is Sri Lanka’s commercial capital.',
+        suggestedAction: 'none', taskTransition: 'none' } });
+    expect(decision.action).toBe('answer_general_question');
+    expect(decision.entities).toEqual({});
+    expect(decision.sessionPatch).toBeUndefined();
+    expect(current.pendingQuestion).toEqual({ text: 'How many guests?', expectedAnswerType: 'guests' });
+  });
+  it('uses the current Explore destination for an explicit hotel request that refers to “there”', () => {
+    const current = context();
+    current.activeSession = undefined;
+    current.pausedSessions = [];
+    current.conversationTopic = 'explore';
+    current.destinationContext = { current: 'Mirissa', comparisons: [], sourceEventId: 'destination-event' };
+    current.message.text = 'I want to book a hotel there';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'hotel_search', entities: { location: 'Mirissa' },
+        confidence: .99, suggestedAction: 'ask_missing', taskTransition: 'continue',
+        proposedAction: { name: 'none', arguments: {} } } });
+
+    expect(decision).toMatchObject({ action: 'continue_flow', targetFlow: 'hotel',
+      entities: { location: 'Mirissa' } });
+    expect(decision.sessionPatch?.collectedFields).toMatchObject({ location: 'Mirissa' });
+    expect(decision.action).not.toBe('execute_search');
+  });
+  it('uses the exact Explore destination and recent traveller-stated food preference for a restaurant listing follow-up', () => {
+    const current = context();
+    current.activeSession = undefined;
+    current.pausedSessions = [];
+    current.conversationTopic = 'explore';
+    current.destinationContext = { current: 'Colombo', comparisons: [], sourceEventId: 'colombo-event' };
+    current.conversationHistory = [
+      { role: 'user', content: 'Where is the best hoppers served in Colombo?' },
+      { role: 'assistant', content: 'I can look for current Colombo listings, but menus are not verified.' },
+    ];
+    current.message.text = 'Can you show me some restaurants?';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'restaurant_search',
+        entities: { location: 'Colombo', additionalPreferences: 'hoppers' }, confidence: .99,
+        taskTransition: 'none', recommendedSchema: 'search_restaurants',
+        proposedAction: { name: 'search', arguments: { schemaId: 'search_restaurants' } } } });
+
+    expect(decision).toMatchObject({ action: 'execute_search', targetFlow: 'restaurant',
+      entities: { location: 'Colombo', additionalPreferences: 'hoppers' }, missingFields: [] });
+    expect(decision.sessionPatch?.collectedFields).toMatchObject({ location: 'Colombo', additionalPreferences: 'hoppers' });
+  });
+  it('treats “where is the best hoppers served” as a restaurant discovery request when CORE receives a search proposal', () => {
+    const current = context();
+    current.activeSession = undefined;
+    current.pausedSessions = [];
+    current.conversationTopic = 'explore';
+    current.message.text = 'Where is the best hoppers served in Sri Lanka Colombo?';
+    expect(isInformationalRequest(current.message.text)).toBe(false);
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'restaurant_search',
+        entities: { location: 'Colombo', additionalPreferences: 'hoppers' }, confidence: .99,
+        taskTransition: 'none', suggestedAction: 'execute_tool', recommendedSchema: 'search_restaurants',
+        proposedAction: { name: 'search', arguments: { schemaId: 'search_restaurants' } } } });
+
+    expect(decision).toMatchObject({ action: 'execute_search', targetFlow: 'restaurant',
+      entities: { location: 'Colombo', additionalPreferences: 'hoppers' }, missingFields: [] });
+  });
+  it('keeps a general food question in Explore when CORE receives no restaurant search proposal', () => {
+    const current = context();
+    current.activeSession = undefined;
+    current.pausedSessions = [];
+    current.conversationTopic = 'explore';
+    current.message.text = 'What are famous dishes of Sri Lanka?';
+    expect(isInformationalRequest(current.message.text)).toBe(true);
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'question_or_faq', intent: 'general_inquiry', entities: {}, confidence: .99,
+        responseText: 'Sri Lanka has a range of dishes.', taskTransition: 'none', suggestedAction: 'none' } });
+
+    expect(decision).toMatchObject({ action: 'answer_general_question', targetFlow: 'none' });
+    expect(decision.sessionPatch).toBeUndefined();
+  });
+  it('does not inherit an Explore destination when the model proposes a different ungrounded location', () => {
+    const current = context();
+    current.activeSession = undefined;
+    current.pausedSessions = [];
+    current.conversationTopic = 'explore';
+    current.destinationContext = { current: 'Colombo', comparisons: [], sourceEventId: 'colombo-event' };
+    current.message.text = 'Can you show me some restaurants?';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'restaurant_search', entities: { location: 'Galle' },
+        confidence: .99, taskTransition: 'none',
+        proposedAction: { name: 'search', arguments: { schemaId: 'search_restaurants' } } } });
+
+    expect(decision.action).not.toBe('execute_search');
+    expect(decision.entities).not.toHaveProperty('location');
+  });
+  it('does not carry a food preference beyond the recent Explore context window', () => {
+    const current = context();
+    current.activeSession = undefined;
+    current.pausedSessions = [];
+    current.conversationTopic = 'explore';
+    current.destinationContext = { current: 'Colombo', comparisons: [], sourceEventId: 'colombo-event' };
+    current.conversationHistory = [
+      { role: 'user', content: 'I want to find places serving hoppers.' },
+      { role: 'assistant', content: 'Sure, what else would you like to know?' },
+      { role: 'user', content: 'Tell me about Galle Fort.' },
+      { role: 'assistant', content: 'Galle Fort is a heritage site.' },
+      { role: 'user', content: 'What is the weather like in the hill country?' },
+    ];
+    current.message.text = 'Can you show me some restaurants?';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'restaurant_search',
+        entities: { location: 'Colombo', additionalPreferences: 'hoppers' }, confidence: .99,
+        taskTransition: 'none', proposedAction: { name: 'search', arguments: { schemaId: 'search_restaurants' } } } });
+
+    expect(decision).toMatchObject({ action: 'execute_search', entities: { location: 'Colombo' } });
+    expect(decision.entities).not.toHaveProperty('additionalPreferences');
+  });
+  it('does not turn a general question about “there” into a workflow or inherited criteria', () => {
+    const current = context();
+    current.activeSession = undefined;
+    current.pausedSessions = [];
+    current.conversationTopic = 'explore';
+    current.destinationContext = { current: 'Mirissa', comparisons: [], sourceEventId: 'destination-event' };
+    current.message.text = 'What can I do there?';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'question_or_faq', intent: 'general_inquiry', entities: {},
+        confidence: .99, responseText: 'You can explore local beaches and nearby nature.',
+        suggestedAction: 'none', taskTransition: 'none' } });
+
+    expect(decision.action).toBe('answer_general_question');
+    expect(decision.targetFlow).toBe('none');
+    expect(decision.entities).toEqual({});
+    expect(decision.sessionPatch).toBeUndefined();
+  });
+  it('keeps a cross-service switch confirmation clarification in the active task context', () => {
+    const current = context();
+    current.message.text = 'I need to book a cab';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'logistics_request', entities: {},
+        confidence: .99, clarificationRequired: true, suggestedAction: 'clarify',
+        taskTransition: 'switch', responseText: 'Would you like to pause this excursion and switch to transport?' } });
+
+    expect(decision).toMatchObject({ action: 'ask_clarifying_question', targetFlow: 'restaurant',
+      reason: 'Confirm whether to switch from restaurant to logistics.' });
+    expect(decision.sessionPatch).toBeUndefined();
+  });
+  it('lets a confirmed structured switch pass the pending-answer mismatch gate for CORE validation', () => {
+    const current = context();
+    current.activeSession = { flow: 'excursion', id: 'active-excursion', revision: 4,
+      lifecycleStatus: 'active', state: 'awaiting_preferences', activeSchema: 'search_excursions',
+      collectedFields: { destination: 'Colombo' }, requiredFields: ['destination'], missingFields: [] };
+    current.conversationTopic = 'excursion';
+    current.pendingQuestion = { text: 'Would you like to continue this request or switch to transport?',
+      workflowId: 'active-excursion', expectedAnswerType: 'service' };
+    current.message.text = 'Yes, switch to transport to the airport.';
+    const analysis = { ...new ConversationAnalyzer().analyze(current), pendingAnswerMismatch: true };
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'logistics_request', entities: { destination: 'airport' },
+        confidence: .99, taskTransition: 'switch', suggestedAction: 'ask_missing',
+        proposedAction: { name: 'none', arguments: {} },
+        structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'logistics_request',
+          source: { workflow: 'excursion', id: 'active-excursion', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+          target: { workflow: 'logistics', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+          criteria: { destination: 'airport' } } } });
+
+    expect(analysis.pendingAnswerMismatch).toBe(true);
+    expect(decision).toMatchObject({ action: 'switch_flow', targetFlow: 'logistics',
+      entities: { destination: 'airport' } });
+  });
+  it('keeps a clear service-switch confirmation out of ambiguous field-question routing', () => {
+    const current = context();
+    current.activeSession = { flow: 'excursion', id: 'active-excursion', revision: 4,
+      lifecycleStatus: 'active', state: 'awaiting_preferences', activeSchema: 'search_excursions',
+      collectedFields: { destination: 'Ella' }, requiredFields: ['destination'], missingFields: [] };
+    current.message.text = 'I want a ride to the airport.';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'logistics_request', entities: { destination: 'airport' },
+        confidence: .99, clarificationRequired: true, taskTransition: 'switch',
+        responseText: 'Would you like to pause the excursion and switch to a ride request?',
+        followUpQuestion: { text: 'Would you like to pause the excursion and switch to a ride request?',
+          expectedAnswerType: 'service' } } });
+
+    expect(decision).toMatchObject({ action: 'ask_clarifying_question', targetFlow: 'excursion',
+      reason: 'Confirm whether to switch from excursion to logistics.' });
+  });
+  it('carries criteria from the immediately preceding service request through a yes-only switch confirmation', () => {
+    const current = context();
+    current.activeSession = { flow: 'excursion', id: 'active-excursion', revision: 4,
+      lifecycleStatus: 'active', state: 'awaiting_preferences', activeSchema: 'search_excursions',
+      collectedFields: { destination: 'Ella' }, requiredFields: ['destination'], missingFields: [] };
+    const persistedSwitch = { action: 'workflow_transition' as const, operation: 'switch' as const,
+      intent: 'logistics_request',
+      source: { workflow: 'excursion' as const, id: 'active-excursion', expectedRevision: 4, expectedLifecycleStatus: 'active' as const },
+      target: { workflow: 'logistics' as const, id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' as const },
+      criteria: { destination: 'airport' } };
+    current.pendingQuestion = { text: 'Would you like me to switch from your excursion request to a ride request? I’ll keep your excursion saved.',
+      workflowId: 'active-excursion', expectedAnswerType: 'service', proposedTransition: persistedSwitch };
+    current.conversationHistory = [
+      { role: 'user', content: 'I want a ride to the airport.' },
+      { role: 'assistant', content: current.pendingQuestion.text },
+    ];
+    current.message.text = 'Yes';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'logistics_request', entities: { destination: 'airport' },
+        confidence: .99, taskTransition: 'switch', suggestedAction: 'ask_missing',
+        proposedAction: { name: 'none', arguments: {} },
+        structuredOperation: persistedSwitch } });
+
+    expect(analysis.role).toBe('extra_preference');
+    expect(decision).toMatchObject({ action: 'switch_flow', targetFlow: 'logistics',
+      entities: { destination: 'airport' }, sessionPatch: { collectedFields: { destination: 'airport' } } });
+  });
+  it('does not let a short confirmation authorize a switch when its exact pending proposal is missing', () => {
+    const current = context();
+    current.activeSession = { flow: 'excursion', id: 'active-excursion', revision: 4,
+      lifecycleStatus: 'active', state: 'awaiting_preferences', activeSchema: 'search_excursions',
+      collectedFields: { destination: 'Ella' }, requiredFields: ['destination'], missingFields: [] };
+    current.pendingQuestion = { text: 'Would you like to switch services?', workflowId: 'active-excursion', expectedAnswerType: 'service' };
+    current.message.text = 'Yes';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'logistics_request', entities: { destination: 'airport' },
+        confidence: .99, taskTransition: 'switch', suggestedAction: 'ask_missing', proposedAction: { name: 'none', arguments: {} },
+        structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'logistics_request',
+          source: { workflow: 'excursion', id: 'active-excursion', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+          target: { workflow: 'logistics', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' }, criteria: { destination: 'airport' } } } });
+    expect(decision.action).toBe('ask_clarifying_question');
+    expect(decision.sessionPatch).toBeUndefined();
+
+    current.pendingQuestion = { text: 'Would you like to switch to a hotel request?', workflowId: 'active-excursion',
+      expectedAnswerType: 'service', proposedTransition: { action: 'workflow_transition', operation: 'switch',
+        intent: 'hotel_search',
+        source: { workflow: 'excursion', id: 'active-excursion', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'hotel', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: { location: 'Ella' } } };
+    const changedQuestion = new ConversationAnalyzer().analyze(current);
+    const changedDecision = new DecisionEngine().decide({ context: current, analysis: changedQuestion,
+      interpretation: { role: 'new_intent', intent: 'logistics_request', entities: { destination: 'airport' },
+        confidence: .99, taskTransition: 'switch', suggestedAction: 'ask_missing', proposedAction: { name: 'none', arguments: {} },
+        structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'logistics_request',
+          source: { workflow: 'excursion', id: 'active-excursion', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+          target: { workflow: 'logistics', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+          criteria: { destination: 'airport' } } } });
+    expect(changedDecision.action).toBe('ask_clarifying_question');
+    expect(changedDecision.sessionPatch).toBeUndefined();
+  });
   it.each([
     ["Let's continue the excursion booking.", {destination:'Colombo',additionalPreferences:'Pool'}, 'Kandy'],
     ["Let's continue the excursion booking in Galle.", {destination:'Galle',additionalPreferences:'Pool'}, 'Galle'],
@@ -49,6 +363,39 @@ describe('DecisionEngine', () => {
       interpretation:{role:'new_intent',intent:'excursion_search',confidence:.99,taskTransition:'resume',entities:{}}});
     expect(result.action).toBe('ask_clarifying_question');
     expect(result.sessionPatch).toBeUndefined();
+  });
+  it('resumes the sole paused task when the model identifies its workflow', () => {
+    const current = context();
+    current.message.text = 'resume';
+    current.activeSession = undefined;
+    current.pausedSessions = [{ flow: 'restaurant', id: 'paused-restaurant', revision: 3,
+      lifecycleStatus: 'paused', state: 'awaiting_preferences', collectedFields: { location: 'Galle' },
+      requiredFields: ['location'], missingFields: [], activeSchema: 'search_restaurants' }];
+    const result = new DecisionEngine().decide({ context: current,
+      analysis: { role: 'command', intent: 'command', targetFlow: 'none', entities: {}, confidence: 1,
+        rawText: 'resume', shouldUseLLM: true, command: 'resume' },
+      interpretation: { role: 'new_intent', intent: 'restaurant_search', entities: {}, confidence: .99,
+        taskTransition: 'resume', suggestedAction: 'none' } });
+    expect(result).toMatchObject({ action: 'switch_flow', transitionMode: 'resume', targetFlow: 'restaurant',
+      sessionPatch: { id: 'paused-restaurant', revision: 3, collectedFields: { location: 'Galle' } } });
+  });
+  it('does not guess which paused workflow to resume when multiple candidates exist', () => {
+    const current = context();
+    current.message.text = 'resume';
+    current.activeSession = undefined;
+    current.pausedSessions = [
+      { flow: 'restaurant', id: 'paused-restaurant', revision: 3, lifecycleStatus: 'paused',
+        state: 'awaiting_preferences', collectedFields: {}, requiredFields: ['location'], missingFields: [] },
+      { flow: 'hotel', id: 'paused-hotel', revision: 2, lifecycleStatus: 'paused',
+        state: 'awaiting_preferences', collectedFields: {}, requiredFields: ['location'], missingFields: [] },
+    ];
+    const result = new DecisionEngine().decide({ context: current,
+      analysis: { role: 'command', intent: 'command', targetFlow: 'none', entities: {}, confidence: 1,
+        rawText: 'resume', shouldUseLLM: true, command: 'resume' },
+      interpretation: { role: 'new_intent', intent: 'restaurant_search', entities: {}, confidence: .99,
+        taskTransition: 'resume', suggestedAction: 'none' } });
+    expect(result.action).toBe('ask_clarifying_question');
+    expect(result.transitionMode).toBeUndefined();
   });
   it('does not let a generic continuation select a historical workflow from a model hint', () => {
     const current=context();current.message.text='Continue';
@@ -203,6 +550,32 @@ describe('DecisionEngine', () => {
         proposedAction: { name: 'open_form', arguments: { schemaId: 'search_hotels' } } } });
     expect(decision).toMatchObject({ action: 'send_form', targetFlow: 'hotel', entities: { location: 'Galle' } });
   });
+  it('keeps honeymoon and romantic stay criteria request-scoped during an explicit hotel switch', () => {
+    const current = context();
+    current.activeSession = { ...current.activeSession!, id: 'restaurant-1', revision: 6,
+      lifecycleStatus: 'active', collectedFields: { location: 'Colombo', additionalPreferences: 'hoppers' },
+      requiredFields: ['location'], missingFields: [] };
+    current.message.text = 'I need to book some place romantic for my honeymoon.';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'hotel_search', entities: {
+        specialOccasion: 'honeymoon', additionalPreferences: 'romantic',
+      }, confidence: .99, taskTransition: 'switch', suggestedAction: 'ask_missing',
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'hotel_search',
+        source: { workflow: 'restaurant', id: 'restaurant-1', expectedRevision: 6, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'hotel', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: { specialOccasion: 'honeymoon', additionalPreferences: 'romantic' } },
+      proposedAction: { name: 'none', arguments: {} } } });
+
+    expect(decision).toMatchObject({ action: 'switch_flow', targetFlow: 'hotel',
+      entities: { specialOccasion: 'honeymoon', additionalPreferences: 'romantic' } });
+    expect(decision.sessionPatch?.collectedFields).toMatchObject({
+      specialOccasion: 'honeymoon', additionalPreferences: 'romantic',
+    });
+    expect(decision.sessionPatch?.collectedFields).not.toHaveProperty('location');
+    expect(decision.missingFields).toContain('location');
+    expect(decision.action).not.toBe('execute_search');
+  });
   it('keeps thanks conversational even while the hotel schema is active', () => {
     const current = context();
     current.activeSession = { ...current.activeSession!, flow: 'hotel',
@@ -281,6 +654,27 @@ describe('DecisionEngine', () => {
     expect(decision).toMatchObject({ action: 'answer_general_question', targetFlow: 'restaurant', entities: {} });
     expect(decision.sessionPatch).toBeUndefined();
     expect(current.activeSession?.collectedFields).toEqual({ location: 'Colombo' });
+  });
+  it('does not let an activity suggestion turn an informational architect follow-up into a service switch', () => {
+    const current = context();
+    current.message.text = "She's an architect. Is there something she would like?";
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'new_intent', intent: 'excursion_search', entities: {}, confidence: 0.96,
+        taskTransition: 'switch', responseText: 'Colombo has several architecture-related places to explore.',
+        followUpQuestion: { text: 'Would you like ideas for architecture-related experiences?',
+          expectedAnswerType: 'preference' }, proposedAction: { name: 'none', arguments: {} } } });
+    expect(decision).toMatchObject({ action: 'answer_general_question', intent: 'general_inquiry',
+      targetFlow: 'restaurant', entities: {} });
+    expect(decision.sessionPatch).toBeUndefined();
+  });
+  it.each(['Can I get transport to Wildish?', 'Can I book transport?', 'Can we plan a day itinerary?'])(
+    'does not suppress an action request as informational: %s', (message) => {
+      expect(isInformationalRequest(message)).toBe(false);
+    });
+  it('treats open-ended experience recommendations as Explore questions', () => {
+    expect(isInformationalRequest('What romantic things could I do in Colombo with my wife?')).toBe(true);
+    expect(isInformationalRequest('What can we do in Colombo?')).toBe(true);
   });
 
   it('does not replace a primary conversational reply with the next required field', () => {
@@ -487,6 +881,65 @@ describe('DecisionEngine', () => {
 
     expect(decision).toMatchObject({ action: 'pause_flow', targetFlow: 'restaurant', entities: {} });
     expect(decision.sessionPatch).toBeUndefined();
+  });
+
+  it('does not treat a refusal of a saved cab request as permission to pause another workflow', () => {
+    const current = context();
+    current.activeSession = { ...current.activeSession!, flow: 'excursion', id: 'active-excursion', revision: 7 };
+    current.pendingQuestion = { text: 'Would you like to use the previously saved cab request?' };
+    current.message.text = 'No';
+    const decision = new DecisionEngine().decide({ context: current,
+      analysis: { role: 'answer_to_current_question', intent: 'logistics_request', targetFlow: 'logistics',
+        entities: { confirmation: false }, confidence: 0.98, rawText: 'No', shouldUseLLM: true },
+      interpretation: { role: 'new_intent', intent: 'logistics_request', entities: {}, confidence: 0.96,
+        taskTransition: 'pause', suggestedAction: 'clarify' } });
+    expect(decision.action).not.toBe('pause_flow');
+  });
+
+  it('keeps an informational honeymoon question out of hotel search and preserves the active task', () => {
+    const current = context();
+    current.activeSession = { ...current.activeSession!, flow: 'excursion', id: 'active-excursion', revision: 7 };
+    current.message.text = 'Where can I celebrate my honeymoon in Sri Lanka?';
+    const decision = new DecisionEngine().decide({ context: current,
+      analysis: { role: 'new_intent', intent: 'hotel_search', targetFlow: 'hotel', entities: {},
+        confidence: 0.9, rawText: current.message.text, shouldUseLLM: true },
+      interpretation: { role: 'question_or_faq', intent: 'hotel_search', entities: { location: 'Sri Lanka' },
+        confidence: 0.94, taskTransition: 'none', proposedAction: { name: 'search', arguments: {} },
+        responseText: 'Which part of Sri Lanka would you like to celebrate in?',
+        followUpQuestion: { text: 'Which part of Sri Lanka would you like to celebrate in?',
+          expectedAnswerType: 'destination' } } });
+    expect(decision).toMatchObject({ action: 'answer_general_question', intent: 'general_inquiry',
+      targetFlow: 'excursion', entities: {} });
+    expect(decision.sessionPatch).toBeUndefined();
+  });
+
+  it('treats Mirissa as the answer to an Explore location question while retaining the active workflow', () => {
+    const current = context();
+    current.activeSession = { ...current.activeSession!, flow: 'excursion', id: 'active-excursion', revision: 7 };
+    current.conversationTopic = 'explore';
+    current.pendingQuestion = { text: 'Which part of Sri Lanka would you like to celebrate in?',
+      expectedAnswerType: 'destination' };
+    current.message.text = 'In Mirissa';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    expect(analysis).toMatchObject({ role: 'answer_to_current_question', intent: 'general_inquiry',
+      targetFlow: 'none', entities: { destination: 'Mirissa' } });
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'question_or_faq', intent: 'general_inquiry', entities: { destination: 'Mirissa' },
+        confidence: 0.95, taskTransition: 'continue', proposedAction: { name: 'none', arguments: {} },
+        responseText: 'Mirissa is a coastal destination. What sort of celebration are you imagining?' } });
+    expect(decision).toMatchObject({ action: 'answer_general_question', intent: 'general_inquiry',
+      targetFlow: 'excursion', entities: {} });
+    expect(decision.sessionPatch).toBeUndefined();
+  });
+
+  it('keeps reset authoritative when the optional model proposal says pause', () => {
+    const current = context();
+    current.message.text = 'Reset';
+    const analysis = new ConversationAnalyzer().analyze(current);
+    const decision = new DecisionEngine().decide({ context: current, analysis,
+      interpretation: { role: 'question_or_faq', intent: 'general_inquiry', entities: {}, confidence: 0.99,
+        taskTransition: 'pause', proposedAction: { name: 'none', arguments: {} } } });
+    expect(decision).toMatchObject({ action: 'handle_command', intent: 'command' });
   });
 
   it('uses contextual model meaning when a keyword hint points to another service', () => {

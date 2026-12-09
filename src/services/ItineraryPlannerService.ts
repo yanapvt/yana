@@ -50,7 +50,7 @@ export class ItineraryPlannerService {
     const route = buildRoute(criteria, dates.length);
     const interestGroups = assignInterestsToStops(criteria.interests, route);
     const days = dates.map((date, index) =>
-      buildDailyPlan(index + 1, date, route[index], criteria, interestGroups[index] ?? [])
+      buildDailyPlan(index + 1, date, route[index], criteria, interestGroups[index] ?? [], route[index - 1])
     );
 
     return {
@@ -91,39 +91,116 @@ function buildTravelDates(arrivalDate?: string, departureDate?: string): string[
 
 function buildRoute(criteria: ItineraryCriteria, dayCount: number): string[] {
   const interests = (criteria.interests ?? []).join(' ').toLowerCase();
-  const route = ['Negombo'];
+  const arrivalBase = airportBase(criteria.arrivalAirport) ?? 'Negombo';
+  const departureBase = airportBase(criteria.departureAirport) ?? 'Negombo';
+  const interestStops: string[] = [];
 
   if (/culture|temple|unesco|historical|museum|kids|family/.test(interests)) {
-    route.push('Sigiriya', 'Kandy');
+    interestStops.push('Sigiriya', 'Kandy');
   }
 
   if (/tea|train|hiking|nature|photography|adventure/.test(interests)) {
-    route.push('Ella');
+    interestStops.push('Ella');
   }
 
   if (/wildlife|safari|elephant|leopard|nature/.test(interests)) {
-    route.push('Yala');
+    interestStops.push('Yala');
   }
 
   if (/beach|surf|snork|diving|whale|romantic/.test(interests)) {
-    route.push('Galle');
+    interestStops.push('Galle');
   }
 
   if (/nightlife|shopping|markets|food/.test(interests)) {
-    route.push('Colombo');
+    interestStops.push('Colombo');
   }
 
-  route.push('Negombo');
+  const uniqueStops = Array.from(new Set(interestStops))
+    .filter((stop) => stop !== arrivalBase && stop !== departureBase);
+  if (dayCount <= 1) return [arrivalBase];
+  if (dayCount === 2) return [arrivalBase, departureBase];
 
-  const uniqueRoute = route.filter((location, index) => index === 0 || location !== route[index - 1]);
-  if (dayCount <= uniqueRoute.length) {
-    return uniqueRoute.slice(0, Math.max(1, dayCount - 1)).concat('Negombo').slice(0, dayCount);
+  // Airport areas anchor the first and last overnight. Order interest stops
+  // geographically between them; this is only a route-shape heuristic, not a
+  // road-routing or travel-time estimate.
+  const availableInteriorDays = dayCount - 2;
+  const interiorStops = orderStopsByGeography(uniqueStops, arrivalBase, departureBase, availableInteriorDays);
+  const routeDays = [arrivalBase, ...interiorStops, departureBase];
+  while (routeDays.length < dayCount) {
+    // Use an additional night at the last visited place instead of inventing
+    // another destination solely to fill the calendar.
+    routeDays.splice(routeDays.length - 1, 0, routeDays.at(-2) ?? arrivalBase);
   }
+  return routeDays.slice(0, dayCount);
+}
 
-  return Array.from(
-    { length: dayCount },
-    (_value, index) => uniqueRoute[Math.min(index, uniqueRoute.length - 1)]
+function airportBase(airport?: string): string | undefined {
+  if (!airport?.trim()) return undefined;
+  const value = airport.toLowerCase();
+  if (/mattala|hambantota|\bhri\b/.test(value)) return 'Hambantota';
+  if (/bandaranaike|katunayake|\bbia\b|\bcmb\b|colombo international/.test(value)) return 'Negombo';
+  if (/ratmalana|\brml\b/.test(value)) return 'Colombo';
+  if (/jaffna|\bjaf\b/.test(value)) return 'Jaffna';
+  if (/batticaloa|\bbtc\b/.test(value)) return 'Batticaloa';
+  if (/china bay|trincomalee|\btco\b/.test(value)) return 'Trincomalee';
+  if (/koggala|\bkct\b/.test(value)) return 'Galle';
+  if (/sigiriya|\bgiu\b/.test(value)) return 'Sigiriya';
+  return undefined;
+}
+
+function orderStopsByGeography(stops: string[], start: string, end: string, limit: number): string[] {
+  if (stops.length < 2 || stops.some((stop) => !DESTINATION_COORDINATES[stop])) return stops.slice(0, limit);
+
+  let bestOrder = stops.slice(0, limit);
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const order of permutations(stops)) {
+    const selected = order.slice(0, limit);
+    const path = [start, ...selected, end];
+    let distance = 0;
+    for (let index = 1; index < path.length; index += 1) {
+      const from = DESTINATION_COORDINATES[path[index - 1]];
+      const to = DESTINATION_COORDINATES[path[index]];
+      if (from && to) distance += greatCircleDistance(from, to);
+    }
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestOrder = selected;
+    }
+  }
+  return bestOrder;
+}
+
+function permutations<T>(values: T[]): T[][] {
+  if (values.length < 2) return [values];
+  return values.flatMap((value, index) =>
+    permutations([...values.slice(0, index), ...values.slice(index + 1)])
+      .map((rest) => [value, ...rest])
   );
+}
+
+type Coordinates = readonly [latitude: number, longitude: number];
+
+const DESTINATION_COORDINATES: Record<string, Coordinates> = {
+  Hambantota: [6.1241, 81.1185],
+  Negombo: [7.2083, 79.8358],
+  Colombo: [6.9271, 79.8612],
+  Sigiriya: [7.957, 80.7603],
+  Kandy: [7.2906, 80.6337],
+  Ella: [6.8667, 81.0466],
+  Yala: [6.3725, 81.5185],
+  Galle: [6.0535, 80.221],
+  Jaffna: [9.6615, 80.0255],
+  Batticaloa: [7.731, 81.6747],
+  Trincomalee: [8.5874, 81.2152],
+};
+
+function greatCircleDistance(from: Coordinates, to: Coordinates): number {
+  const radians = (degrees: number): number => degrees * Math.PI / 180;
+  const latitudeDelta = radians(to[0] - from[0]);
+  const longitudeDelta = radians(to[1] - from[1]);
+  const haversine = Math.sin(latitudeDelta / 2) ** 2
+    + Math.cos(radians(from[0])) * Math.cos(radians(to[0])) * Math.sin(longitudeDelta / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine));
 }
 
 function buildDailyPlan(
@@ -131,7 +208,8 @@ function buildDailyPlan(
   date: string,
   location: string,
   criteria: ItineraryCriteria,
-  assignedInterests: string[]
+  assignedInterests: string[],
+  previousLocation?: string
 ): DailyItineraryPlan {
   const experiences = assignedInterests.length ? assignedInterests : ['Local highlights', 'Food Experiences'];
   const interestFocus = experiences.join(', ');
@@ -139,6 +217,20 @@ function buildDailyPlan(
   const isDepartureDay = date === criteria.departureDate;
   const locationProfile = getLocationProfile(location);
   const placeSuggestions = buildPlaceSuggestions(location, experiences);
+  const childAges = criteria.children ? parseChildAges(criteria.childAges) : [];
+  const mobilityNote = criteria.walkingPreference === 'Minimal'
+    ? 'Keep walking light and favor short, accessible stops.'
+    : criteria.walkingPreference === 'High'
+      ? 'Include active walking where suitable.'
+      : criteria.walkingPreference === 'Moderate' ? 'Use a moderate walking pace with rest breaks.' : undefined;
+  const travellerNotes = [
+    childAges.length ? `Activities should suit the children aged ${childAges.join(', ')}.` : undefined,
+    mobilityNote,
+    criteria.specialRequirements?.trim() ? `Plan around: ${criteria.specialRequirements.trim()}.` : undefined,
+  ].filter((note): note is string => Boolean(note));
+  const transferIntro = previousLocation && previousLocation !== location
+    ? `Transfer from ${previousLocation} to ${location}; confirm the route and timing before scheduling activities. `
+    : '';
 
   return {
     day,
@@ -146,25 +238,35 @@ function buildDailyPlan(
     location,
     morning: isArrivalDay
       ? `Arrive at ${criteria.arrivalAirport ?? 'BIA'}, clear immigration, and transfer to ${location} for the first easy overnight stop.`
-      : `Explore ${location} with a focus on ${interestFocus}.`,
+      : isDepartureDay
+        ? `Check out from ${previousLocation ?? location} and allow time for the transfer to ${criteria.departureAirport ?? 'BIA'}. Confirm the pickup time using a live route estimate.`
+        : `${transferIntro}Explore ${location} with a focus on ${interestFocus}.`,
     afternoon: isDepartureDay
-      ? 'Keep the afternoon light near the airport side, allow time for packing, checkout, and the final transfer.'
-      : `Add nearby ${locationProfile.setting} experiences that match ${interestFocus}, with rest time built in.`,
+      ? `Keep the afternoon light near the airport side, allow time for packing, checkout, and the final transfer.${travellerNotes.length ? ` ${travellerNotes.join(' ')}` : ''}`
+      : `Add nearby ${locationProfile.setting} experiences that match ${interestFocus}, with rest time built in.${travellerNotes.length ? ` ${travellerNotes.join(' ')}` : ''}`,
     evening: isDepartureDay
       ? `Depart from ${criteria.departureAirport ?? 'BIA'} at ${criteria.departureTime ?? 'your departure time'}.`
       : locationProfile.evening,
-    hotel: `${criteria.accommodationStyle ?? 'Comfort'} stay in ${location}`,
-    restaurantSuggestions: [
-      `Breakfast near ${location}`,
-      `Lunch close to the main activity area`,
-      `Dinner matching ${criteria.travelStyle ?? 'mixed'} travel style`,
-    ],
+    hotel: isDepartureDay ? 'No overnight stay planned on the departure day' : `${criteria.accommodationStyle ?? 'Comfort'} stay in ${location}`,
+    restaurantSuggestions: isDepartureDay
+      ? [`Breakfast near ${previousLocation ?? location} before checkout`, 'Lunch only if transfer timing allows']
+      : [
+        `Breakfast near ${location}`,
+        `Lunch close to the main activity area`,
+        `Dinner matching ${criteria.travelStyle ?? 'mixed'} travel style`,
+      ],
     experiences: Array.from(new Set([...experiences, 'Local culture', 'Scenic stop'])),
     transport: criteria.preferredTransport ?? 'Private Driver',
-    estimatedTravelTime: isArrivalDay || isDepartureDay ? 'Airport transfer timing to confirm' : '1-3 hours, optimized to avoid backtracking',
+    estimatedTravelTime: 'Confirm route and travel time with a live routing source before travel',
     approximateCost: criteria.budget ? `${criteria.budget} day estimate` : 'To estimate after provider checks',
     placeSuggestions,
   };
+}
+
+function parseChildAges(value?: string): number[] {
+  if (!value?.trim()) return [];
+  return value.split(/[,;\s]+/).map((age) => Number(age.trim()))
+    .filter((age) => Number.isInteger(age) && age >= 0 && age <= 17);
 }
 
 function assignInterestsToStops(interests: string[] | undefined, route: string[]): string[][] {
@@ -215,7 +317,7 @@ function getLocationProfile(location: string): {
     };
   }
 
-  if (/galle|negombo|mirissa|bentota|unawatuna/.test(key)) {
+  if (/galle|negombo|mirissa|bentota|unawatuna|hambantota/.test(key)) {
     return {
       setting: 'coastal',
       evening: 'Dinner near the coast, with sunset time or an easy seaside walk if the group has energy.',
@@ -351,7 +453,12 @@ function buildUnsplashImageUrl(query: string): string {
 function buildOverview(criteria: ItineraryCriteria, days: DailyItineraryPlan[]): string {
   const firstStop = days[0]?.location ?? 'Negombo';
   const finalStop = days[days.length - 1]?.location ?? 'Negombo';
-  return `${days.length} day Sri Lanka round trip from BIA, starting gently in ${firstStop} and ending near ${finalStop} for the departure transfer, balancing ${criteria.travelStyle ?? 'mixed'} travel with ${criteria.preferredTransport ?? 'flexible transport'}.`;
+  const spansSeveralPlaces = new Set(days.map((day) => day.location)).size >= 3;
+  const requestsShortTransfers = /avoid\s+(?:long\s+)?(?:transfers|drives)|short\s+(?:transfers|drives)/i.test(criteria.specialRequirements ?? '');
+  const routeCaution = requestsShortTransfers && spansSeveralPlaces
+    ? ' Transfer times have not been verified; this route spans several regions, so consider fewer stops or check live routes before booking.'
+    : '';
+  return `${days.length} day Sri Lanka trip from ${criteria.arrivalAirport ?? 'BIA'}, starting gently in ${firstStop} and ending near ${finalStop} for the departure transfer to ${criteria.departureAirport ?? 'BIA'}, balancing ${criteria.travelStyle ?? 'mixed'} travel with ${criteria.preferredTransport ?? 'flexible transport'}.${routeCaution}`;
 }
 
 function buildMapSummary(criteria: ItineraryCriteria, route: string[]): string {
@@ -371,35 +478,19 @@ function buildOrchestration(
   days: DailyItineraryPlan[]
 ): ItineraryOrchestrationPlan {
   const guests = (criteria.adults ?? 1) + (criteria.children ?? 0);
-  const uniqueLocations = Array.from(new Set(days.map((day) => day.location)));
 
   return {
-    hotels: uniqueLocations.map((location) => ({
-      location,
-      checkinDate: criteria.arrivalDate,
-      checkoutDate: criteria.departureDate,
-      guests,
-      rooms: Math.max(1, Math.ceil(guests / 2)),
-      hotelType: criteria.accommodationStyle,
-    })),
-    restaurants: days.flatMap((day) => [
-      {
+    hotels: buildHotelStays(criteria, days, guests),
+    restaurants: days.flatMap((day) => (day.date === criteria.departureDate ? [] : ['12:30', '19:30'])
+      .map((diningTime) => ({
         location: day.location,
         diningDate: day.date,
-        diningTime: '12:30',
+        diningTime,
         guests,
         diningStyle: criteria.travelStyle,
         priceRange: criteria.budget ?? '$$',
-      },
-      {
-        location: day.location,
-        diningDate: day.date,
-        diningTime: '19:30',
-        guests,
-        diningStyle: criteria.travelStyle,
-        priceRange: criteria.budget ?? '$$',
-      },
-    ]),
+      }))
+    ),
     excursions: days.flatMap((day) =>
       day.experiences
         .filter((experience) => !/local culture|scenic stop/i.test(experience))
@@ -413,15 +504,107 @@ function buildOrchestration(
           tourType: criteria.travelStyle,
         }))
     ),
-    logistics: days.map((day) => ({
-      pickupLocation: day.day === 1 ? criteria.arrivalAirport : day.location,
-      destination: day.location,
-      pickupDate: day.date,
-      pickupTime: day.day === 1 ? criteria.arrivalTime : '09:00',
-      passengers: guests,
-      vehicleType: criteria.preferredTransport,
-      journeyType: day.day === 1 ? 'Airport Transfer' : 'Intercity',
-      budget: criteria.budget,
-    })),
+    logistics: buildLogisticsTransfers(criteria, days, guests),
   };
+}
+
+function buildLogisticsTransfers(
+  criteria: ItineraryCriteria,
+  days: DailyItineraryPlan[],
+  passengers: number
+): LogisticsSearchCriteria[] {
+  const transfers: LogisticsSearchCriteria[] = [];
+  const usesRailOrPublicTransport = /train|public transport/i.test(criteria.preferredTransport ?? '');
+
+  for (const [index, day] of days.entries()) {
+    const previousLocation = days[index - 1]?.location;
+    const isDepartureDay = day.date === criteria.departureDate;
+    const common = {
+      pickupDate: day.date,
+      passengers,
+      vehicleType: toVehicleType(criteria.preferredTransport),
+      budget: criteria.budget,
+    };
+
+    if (index === 0) {
+      transfers.push({
+        ...common,
+        pickupLocation: criteria.arrivalAirport,
+        destination: day.location,
+        pickupTime: criteria.arrivalTime,
+        journeyType: 'Arrival Airport Transfer',
+      });
+      if (isDepartureDay) {
+        transfers.push({
+          ...common,
+          pickupLocation: day.location,
+          destination: criteria.departureAirport ?? day.location,
+          pickupTime: undefined,
+          journeyType: 'Departure Airport Transfer',
+        });
+      }
+      continue;
+    }
+
+    if (isDepartureDay) {
+      transfers.push({
+        ...common,
+        pickupLocation: previousLocation ?? day.location,
+        destination: criteria.departureAirport ?? day.location,
+        pickupTime: undefined,
+        journeyType: 'Departure Airport Transfer',
+      });
+      continue;
+    }
+
+    if (!usesRailOrPublicTransport && previousLocation && previousLocation !== day.location) {
+      transfers.push({
+        ...common,
+        pickupLocation: previousLocation,
+        destination: day.location,
+        pickupTime: undefined,
+        journeyType: 'Intercity',
+      });
+    }
+  }
+
+  return transfers;
+}
+
+function buildHotelStays(
+  criteria: ItineraryCriteria,
+  days: DailyItineraryPlan[],
+  guests: number
+): HotelSearchCriteria[] {
+  const stays: HotelSearchCriteria[] = [];
+  let index = 0;
+  const lastOvernightIndex = days.length - 2;
+
+  while (index <= lastOvernightIndex) {
+    const firstNight = days[index];
+    let nextIndex = index + 1;
+    while (nextIndex <= lastOvernightIndex && days[nextIndex].location === firstNight.location) nextIndex += 1;
+
+    const checkoutDay = days[nextIndex];
+    if (checkoutDay) {
+      stays.push({
+        location: firstNight.location,
+        checkinDate: firstNight.date,
+        checkoutDate: checkoutDay.date,
+        guests,
+        rooms: Math.max(1, Math.ceil(guests / 2)),
+        hotelType: criteria.accommodationStyle,
+      });
+    }
+    index = nextIndex;
+  }
+
+  return stays;
+}
+
+function toVehicleType(preferredTransport?: string): string | undefined {
+  if (!preferredTransport || /^(train|train journeys|public transport|mixed)$/i.test(preferredTransport.trim())) {
+    return undefined;
+  }
+  return preferredTransport;
 }

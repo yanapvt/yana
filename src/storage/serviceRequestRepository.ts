@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type { FormType, ServiceRequestForm, StoredServiceRequest } from '../types/forms.js';
 import { pool } from '../db/connection.js';
 import { PersistenceError } from './Persistence.js';
+import type { PoolClient } from 'pg';
 function requestId(key?: string): string {
   if (!key) return crypto.randomUUID();
   const hash = crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
@@ -16,7 +17,8 @@ export interface ServiceRequestRepository {
     userId: string,
     type: ServiceFormType,
     form: T,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    transaction?: PoolClient
   ): Promise<StoredServiceRequest<T>>;
   findByUserId(userId: string, type?: ServiceFormType): Promise<StoredServiceRequest[]>;
 }
@@ -28,8 +30,10 @@ export class InMemoryServiceRequestRepository implements ServiceRequestRepositor
     userId: string,
     type: ServiceFormType,
     form: T,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    transaction?: PoolClient
   ): Promise<StoredServiceRequest<T>> {
+    if (transaction) throw new PersistenceError();
     const id = requestId(idempotencyKey);
     const existing = this.requests.find((request) => request.id === id && request.userId === userId && request.type === type);
     if (existing) {
@@ -78,7 +82,8 @@ export class PostgresServiceRequestRepository implements ServiceRequestRepositor
     userId: string,
     type: ServiceFormType,
     form: T,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    transaction?: PoolClient
   ): Promise<StoredServiceRequest<T>> {
     const phoneNumber = normalizePhoneNumber(userId);
     const phoneHash = crypto.createHash('sha256').update(phoneNumber).digest('hex');
@@ -91,9 +96,9 @@ export class PostgresServiceRequestRepository implements ServiceRequestRepositor
       createdAt: createdAt.toISOString(),
     };
 
-    const client = await pool.connect();
+    const client = transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!transaction) await client.query('BEGIN');
 
       const userResult = await client.query<{ user_id: string }>(
         `INSERT INTO users (phone_number, phone_hash, created_at, updated_at)
@@ -134,7 +139,7 @@ export class PostgresServiceRequestRepository implements ServiceRequestRepositor
       const existing = serviceRequests.find((entry) => entry.id === request.id && entry.userId === userId && entry.type === type);
       if (existing) {
         if (JSON.stringify(existing.form) !== JSON.stringify(form)) throw new PersistenceError('conflict');
-        await client.query('COMMIT');
+        if (!transaction) await client.query('COMMIT');
         return { ...existing, form: existing.form as T, createdAt: new Date(existing.createdAt) };
       }
 
@@ -152,7 +157,7 @@ export class PostgresServiceRequestRepository implements ServiceRequestRepositor
         ]
       );
 
-      await client.query('COMMIT');
+      if (!transaction) await client.query('COMMIT');
 
       return {
         id: request.id,
@@ -162,10 +167,10 @@ export class PostgresServiceRequestRepository implements ServiceRequestRepositor
         createdAt,
       };
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!transaction) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!transaction) client.release();
     }
   }
 

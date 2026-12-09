@@ -4,6 +4,7 @@ import { ExcursionSearchSessionService } from './excursionSearchSessionService.j
 import { RestaurantSearchSessionService } from './restaurantSearchSessionService.js';
 import { InMemoryHotelSearchSessionRepository } from '../storage/hotelSearchSessionRepository.js';
 import { InMemoryRestaurantSearchSessionRepository } from '../storage/restaurantSearchSessionRepository.js';
+import { setWorkflowLifecycleFixture } from '../tests/fixtures/workflowLifecycle.js';
 
 class InstanceStateStore {
   private values = new Map<string, unknown>();
@@ -69,7 +70,7 @@ describe('shared session continuity contract', () => {
       additionalPreferences: 'Anniversary trip',
     });
 
-    await first.pause(user);
+    await setWorkflowLifecycleFixture(first, user, 'paused');
 
     const restarted = new HotelSearchSessionService(new InstanceStateStore() as any, durable);
     expect(await restarted.get(user)).toMatchObject({
@@ -79,7 +80,7 @@ describe('shared session continuity contract', () => {
         additionalPreferences: 'Anniversary trip',
       },
     });
-    await restarted.resume(user);
+    await setWorkflowLifecycleFixture(restarted, user, 'active');
     expect(await new HotelSearchSessionService(new InstanceStateStore() as any, durable).get(user)).toMatchObject({
       lifecycleStatus: 'active',
       criteria: { location: 'Galle', additionalPreferences: 'Anniversary trip' },
@@ -95,10 +96,10 @@ describe('shared session continuity contract', () => {
     await first.selectHotel(user, 1);
     await first.markSourcingConsentPending(user);
     await first.markSourcingRequestSaved(user, 'durable-request-1');
-    await first.pause(user);
+    await setWorkflowLifecycleFixture(first, user, 'paused');
 
     const resumed = new HotelSearchSessionService(new InstanceStateStore() as any, durable);
-    await resumed.resume(user);
+    await setWorkflowLifecycleFixture(resumed, user, 'active');
 
     expect(await resumed.get(user)).toMatchObject({
       lifecycleStatus: 'active',

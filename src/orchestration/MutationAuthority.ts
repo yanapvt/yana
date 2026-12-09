@@ -14,16 +14,23 @@ const factSegments = (message: string) => message.split(/[.!?;]|,\s*(?=(?:and\s+
  * the answer, not an instruction to replace saved traveller criteria. */
 export function isInformationalRequest(message: string): boolean {
   const trimmed = message.trim();
+  // Modal questions can still be requests to perform a task. Keep semantic
+  // routing with the central interpreter, but do not let this safety
+  // classifier suppress an explicit "can we plan / can I get" request.
+  const asksForAction = /^(?:can|could|would|will)\s+(?:i|we|you)\s+(?:please\s+)?(?:get|find|show|search|arrange|book|plan|organize|start|create|set up|help\s+(?:me\s+)?(?:find|plan|book))\b/i.test(trimmed);
+  if (asksForAction) return false;
   const discussion = /^(?:i|we)\s+(?:want|would like|need)\s+(?:to\s+(?:know|learn|ask|understand|hear|find out|compare|discuss)\b|(?:some\s+)?(?:information|details|advice|guidance|an overview)\b)/i.test(trimmed) ||
     /^(?:i|we)\s+(?:visited|have visited|went to|live in|lived in|used to live in)\b/i.test(trimmed);
   if (discussion) return true;
   const asks = /^(?:what|why|how|where|when|which|is|are|does|do|can|could|would|should|tell me|explain|describe)\b/i.test(trimmed) ||
     /\?\s*$/.test(trimmed);
+  const openExploreQuestion = /^what\b.{0,100}\b(?:can|could|should)\s+(?:i|we)\s+(?:do|see|visit)\b/i.test(trimmed);
   const changes = requestsExplicitChange(trimmed) ||
     /\b(?:change|update|replace|switch|move|set|make|correct)\b/i.test(trimmed);
   const requestsDiscovery = /\b(?:recommend|suggest|show|find|search|list)\b/i.test(trimmed) ||
+    /\bwhere\s+(?:(?:can|could|should)\s+(?:i|we)\s+(?:eat|dine)|(?:is|are)\s+(?:the\s+)?(?:best\s+)?[\p{L}\p{N}'’-]+(?:\s+[\p{L}\p{N}'’-]+){0,4}\s+served)\b/iu.test(trimmed) ||
     /\bwhat\s+(?:(?:activit(?:y|ies)|experiences?|things?)\s+)?(?:can|could|should)\s+(?:i|we)\s+(?:do|see|visit)\b/i.test(trimmed);
-  return asks && !changes && !requestsDiscovery;
+  return asks && !changes && (openExploreQuestion || !requestsDiscovery);
 }
 
 /** A model's confidence and explicit flag are claims, not evidence. Admit a
@@ -92,7 +99,7 @@ export function supportedWorkflowFields(flow: OrchestrationFlow, proposed: Recor
     if (previous !== undefined && JSON.stringify(previous) !== JSON.stringify(value) &&
         !answeringPending && !requestsIndependentCriterion(message, canonical) &&
         !requestsCriteriaChange(message, canonical)) continue;
-    if (previous === undefined && !answeringPending && !explicitChange && !requestsNewCriterion(message, canonical, value)) continue;
+    if (previous === undefined && !answeringPending && !explicitChange && !requestsNewCriterion(message, canonical, value, flow)) continue;
     grounded[field] = value;
   }
   return validateCriteria(flow, grounded, false);
@@ -132,22 +139,44 @@ function requestsCriteriaChange(message: string, field: string): boolean {
   return labels.test(text) && /\b(?:prefer|want|would like|make it|change|set)\b/i.test(text);
 }
 
-function requestsNewCriterion(message: string, field: string, value: unknown): boolean {
+function requestsNewCriterion(message: string, field: string, value: unknown, flow: OrchestrationFlow): boolean {
   // A request to search is not authority to save every model-suggested field.
   // The instruction must identify the proposed criterion itself.
   if (requestsCriteriaChange(message, field) || requestsIndependentCriterion(message, field)) return true;
+  // A flight number is a request-scoped transport detail. Accept it only when
+  // the traveller explicitly labels the same value as a flight number.
+  if (flow === 'logistics' && field === 'flightNumber' && typeof value === 'string' &&
+      /\bflight\s+(?:number\s*)?[A-Z0-9-]{2,}\b/i.test(message) &&
+      travellerSupportsValue(message, value, field)) return true;
+  // A natural restaurant-finding question can state its place and dish without
+  // using a form-like "search in X" construction. CORE admits only the exact
+  // place/topic already present in that turn and only for restaurant discovery.
+  if (flow === 'restaurant' && (field === 'location' || field === 'additionalPreferences') &&
+      isRestaurantVenueSearchRequest(message) && typeof value === 'string' &&
+      travellerSupportsValue(message, value, field)) return true;
+  // Explicit hotel booking intent makes an occasion and descriptive stay
+  // preference request-scoped criteria. The proposed values must still occur
+  // in the customer's own turn; these are never promoted to profile memory.
+  if (flow === 'hotel' && (field === 'specialOccasion' || field === 'additionalPreferences') &&
+      /\b(?:book|reserve|reservation)\b/i.test(message) && typeof value === 'string' &&
+      travellerSupportsValue(message, value, field)) return true;
   if (field === 'location' || field === 'destination' || field === 'pickupLocation' || field === 'dropOffLocation') {
     if (typeof value !== 'string' ||
-        !(/\b(?:find|search|show|recommend|look|book|reserve)\b/i.test(message) ||
-          /\b(?:want|would like|need)\s+(?:(?:a|some)\s+)?(?:hotel|hotels|stay|stays|restaurant|restaurants|dining|activity|activities|excursion|excursions|transport|transfer|taxi)\b/i.test(message) ||
+        !(/\b(?:find|search|show|recommend|look|book|reserve|arrange|organize|plan)\b/i.test(message) ||
+          /\b(?:switch|change)\s+to\s+(?:hotels?|stays?|restaurants?|dining|activit(?:y|ies)|excursions?|transport|transfers?|taxis?)\b/i.test(message) ||
+          /\b(?:want|would like|need)\s+(?:(?:a|some)\s+)?(?:hotel|hotels|stay|stays|restaurant|restaurants|dining|activity|activities|excursion|excursions|transport|transfer|airport transfer|ride|rides|cab|cabs|taxi|taxis|car|driver)\b/i.test(message) ||
           /\bwhat\s+(?:(?:activit(?:y|ies)|experiences?|things?)\s+)?(?:can|could|should)\s+(?:i|we)\s+(?:do|see|visit)\b/i.test(message))) return false;
     const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const relation = field === 'pickupLocation' ? 'from|at' : field === 'dropOffLocation' ? 'to|at' : 'in|near|around|at|to';
-    return new RegExp(`\\b(?:${relation})\\s+${escaped}\\b`, 'i').test(message);
+    return new RegExp(`\\b(?:${relation})\\s+(?:the\\s+)?${escaped}\\b`, 'i').test(message);
   }
   if (field === 'guests') return /\bfor\s+(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\b/i.test(message);
   if (field === 'cuisine') return /\b(?:restaurants?|dining|food|cuisine)\b/i.test(message);
   return false;
+}
+
+function isRestaurantVenueSearchRequest(message: string): boolean {
+  return /\bwhere\s+(?:(?:can|could|should)\s+(?:i|we)\s+(?:eat|dine)|(?:is|are)\s+(?:the\s+)?(?:best\s+)?[\p{L}\p{N}'’-]+(?:\s+[\p{L}\p{N}'’-]+){0,4}\s+served)\b/iu.test(message);
 }
 
 function requestsExplicitChange(message: string): boolean {

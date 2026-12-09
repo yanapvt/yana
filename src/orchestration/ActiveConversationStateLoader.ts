@@ -10,6 +10,7 @@ import type {
   OrchestrationSessionSnapshot,
 } from './Orchestrator.js';
 import { missingFields as computeMissing, requiredFieldsForAction, validateCriteria, workflow, WORKFLOW_SCHEMA_VERSION } from './WorkflowDefinitions.js';
+import { PersistenceError } from '../storage/Persistence.js';
 
 interface SessionCandidate {
   schemaVersion?: string;
@@ -55,15 +56,17 @@ export class ActiveConversationStateLoader {
     activeSession: OrchestrationSessionSnapshot | null;
     pausedSessions: OrchestrationSessionSnapshot[];
   }> {
-    const candidates = (
-      await Promise.all([
-        this.dependencies.loadHotel?.(userId) ?? loadHotelCandidate(userId),
-        this.dependencies.loadRestaurant?.(userId) ?? loadRestaurantCandidate(userId),
-        this.dependencies.loadExcursion?.(userId) ?? loadExcursionCandidate(userId),
-        this.dependencies.loadLogistics?.(userId) ?? loadLogisticsCandidate(userId),
-        this.dependencies.loadItinerary?.(userId) ?? loadItineraryCandidate(userId),
-      ])
-    ).filter((candidate): candidate is SessionCandidate => candidate !== null);
+    const reads = await Promise.allSettled([
+      this.dependencies.loadHotel?.(userId) ?? loadHotelCandidate(userId),
+      this.dependencies.loadRestaurant?.(userId) ?? loadRestaurantCandidate(userId),
+      this.dependencies.loadExcursion?.(userId) ?? loadExcursionCandidate(userId),
+      this.dependencies.loadLogistics?.(userId) ?? loadLogisticsCandidate(userId),
+      this.dependencies.loadItinerary?.(userId) ?? loadItineraryCandidate(userId),
+    ]);
+    const failedRead = reads.find((read): read is PromiseRejectedResult => read.status === 'rejected');
+    if (failedRead) throw failedRead.reason;
+    const candidates = reads
+      .flatMap(read => read.status === 'fulfilled' && read.value ? [read.value] : []);
 
     const ordered = candidates.sort(
       (left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt)
@@ -71,11 +74,20 @@ export class ActiveConversationStateLoader {
     // Sessions written before lifecycle tracking was introduced are active by
     // default. Only an explicit pause removes a workflow from control.
     const active = ordered.find((candidate) => candidate.lifecycleStatus !== 'paused');
-    if (!active) return { activeSession: null, pausedSessions: ordered.slice(0, 4).map(snapshot) };
+    // There are five supported workflow types. Keep every paused workflow in
+    // the authoritative snapshot: lifecycle transitions such as Reset must be
+    // able to account for all persisted requests, even when none is active.
+    if (!active) return { activeSession: null, pausedSessions: ordered.map(snapshot) };
+    const activeTime = Date.parse(active.updatedAt);
+    const otherActive = ordered.filter(candidate => candidate !== active && candidate.lifecycleStatus !== 'paused');
+    if (otherActive.length && (!Number.isFinite(activeTime) || otherActive.some(candidate =>
+        !Number.isFinite(Date.parse(candidate.updatedAt)) || Date.parse(candidate.updatedAt) === activeTime))) {
+      throw new PersistenceError('conflict');
+    }
 
     return {
       activeSession: snapshot(active),
-      pausedSessions: ordered.filter((candidate) => candidate !== active).slice(0, 4).map(snapshot),
+      pausedSessions: ordered.filter((candidate) => candidate !== active).map(snapshot),
     };
   }
 }
@@ -248,6 +260,11 @@ function buildVerifiedResults(
       resultId,
       position: index + 1,
       name: name.slice(0, 120),
+      ...(typeof record.address === 'string' ? { address: record.address.slice(0, 300) }
+        : typeof record.formattedAddress === 'string' ? { address: record.formattedAddress.slice(0, 300) } : {}),
+      ...(typeof record.googlePlaceId === 'string' && record.googlePlaceId
+        ? { placeId: record.googlePlaceId.slice(0, 200) }
+        : typeof record.placeId === 'string' && record.placeId ? { placeId: record.placeId.slice(0, 200) } : {}),
       rating: typeof record.rating === 'number' ? record.rating : undefined,
     }];
   });

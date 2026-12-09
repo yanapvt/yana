@@ -1,11 +1,14 @@
 import { validateCriteria, canonicalField, WORKFLOW_SCHEMA_VERSION } from '../orchestration/WorkflowDefinitions.js';
 import { PersistenceError } from '../storage/Persistence.js';
 import crypto from 'node:crypto';
+import type { PoolClient } from 'pg';
+import { consumeWorkflowMutationPermit, type WorkflowMutationPermit } from '../orchestration/DecisionEngine.js';
 import type { BasicProfileForm } from '../types/forms.js';
 import { getStateStore, type StateStore } from './StateStore.js';
 import type { GeneratedItinerary } from './ItineraryPlannerService.js';
 import type { ItineraryCriteria } from './itineraryRequestMapper.js';
 import { logInfrastructureFallback } from './InfrastructureLog.js';
+import { retryTransientDatabaseRead } from '../db/transientReadRetry.js';
 import {
   PostgresItinerarySessionRepository,
   type ItinerarySessionRepository,
@@ -53,33 +56,85 @@ export class ItinerarySessionService {
 
   async getAuthoritative(userId: string): Promise<ItinerarySession | null> {
     try {
-      return await this.repository.findLatestActiveByUserId(userId);
+      return await retryTransientDatabaseRead(() => this.repository.findLatestActiveByUserId(userId));
+    } catch (error) {
+      if (error instanceof PersistenceError) throw error;
+      if (process.env.NODE_ENV !== 'production') {
+        const value = error && typeof error === 'object'
+          ? error as { name?: unknown; code?: unknown; message?: unknown; stack?: unknown }
+          : undefined;
+        const frames = typeof value?.stack === 'string'
+          ? value.stack.split('\n').slice(1, 9).map((frame) => {
+            const match = frame.match(/(?:[/\\])([^/\\()]+:\d+:\d+)\)?$/);
+            return match?.[1];
+          }).filter((frame): frame is string => Boolean(frame))
+          : [];
+        console.error('itinerary_session_authoritative_read_failed', {
+          stage: 'postgres_authoritative_read',
+          errorType: typeof value?.name === 'string' ? value.name : 'Error',
+          code: typeof value?.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(value.code) ? value.code : undefined,
+          errorMessage: value?.name === 'TypeError' && typeof value.message === 'string'
+            ? value.message.slice(0, 180).replace(/[+]?\d{8,}/g, '[number]')
+            : undefined,
+          stackFrames: frames,
+        });
+      }
+      throw new PersistenceError();
     }
-    catch { throw new PersistenceError(); }
+  }
+
+  async getAuthoritativeInTransaction(userId: string, transaction: PoolClient): Promise<ItinerarySession | null> {
+    if (!(this.repository instanceof PostgresItinerarySessionRepository)) throw new PersistenceError();
+    return this.repository.findLatestActiveByUserId(userId, transaction);
   }
 
   async getByWorkspaceToken(token: string): Promise<ItinerarySession | null> {
     try { return await this.repository.findByWorkspaceTokenHash?.(crypto.createHash('sha256').update(token).digest('hex')) ?? null; }
-    catch { throw new PersistenceError(); }
+    catch (error) {
+      if (error instanceof PersistenceError) throw error;
+      if (process.env.NODE_ENV !== 'production') {
+        const value = error && typeof error === 'object'
+          ? error as { name?: unknown; code?: unknown; message?: unknown; stack?: unknown }
+          : undefined;
+        const frames = typeof value?.stack === 'string'
+          ? value.stack.split('\n').slice(1, 9).map((frame) => {
+            const match = frame.match(/(?:[/\\])([^/\\()]+:\d+:\d+)\)?$/);
+            return match?.[1];
+          }).filter((frame): frame is string => Boolean(frame))
+          : [];
+        console.error('itinerary_workspace_token_read_failed', {
+          stage: 'postgres_workspace_lookup',
+          errorType: typeof value?.name === 'string' ? value.name : 'Error',
+          code: typeof value?.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(value.code) ? value.code : undefined,
+          errorMessage: typeof value?.message === 'string'
+            ? value.message.slice(0, 180).replace(/[+]?[0-9a-f]{32,}/gi, '[redacted]')
+            : undefined,
+          stackFrames: frames,
+        });
+      }
+      throw new PersistenceError();
+    }
   }
 
-  async attachWorkspace(userId: string, token: string): Promise<ItinerarySession> {
-    const session = await this.getAuthoritative(userId);
+  async attachWorkspace(userId: string, token: string, transaction?: PoolClient): Promise<ItinerarySession> {
+    if (transaction && !(this.repository instanceof PostgresItinerarySessionRepository)) throw new PersistenceError();
+    const session = transaction ? await this.repository.findLatestActiveByUserId(userId, transaction) : await this.getAuthoritative(userId);
     if (!session?.itinerary) throw new PersistenceError();
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
     if (session.workspaceAccess?.tokenHash === tokenHash && Date.parse(session.expiresAt) > Date.now()) return session;
     const now = new Date();
     const updated = { ...session, workspaceAccess: { tokenHash, createdAt: now.toISOString() },
       expiresAt: new Date(now.getTime() + ITINERARY_SESSION_LIFETIME_MS).toISOString(), updatedAt: now.toISOString() };
-    await this.save(updated);
+    await this.save(updated, transaction);
     return { ...updated, revision: (session.revision ?? 0) + 1 };
   }
 
-  async commitEdit(userId: string, tripId: string, expectedRevision: number, itinerary: GeneratedItinerary): Promise<ItinerarySession> {
-    const session = await this.getAuthoritative(userId);
+  async commitEdit(userId: string, tripId: string, expectedRevision: number, itinerary: GeneratedItinerary, transaction?: PoolClient): Promise<ItinerarySession> {
+    if (transaction && !(this.repository instanceof PostgresItinerarySessionRepository)) throw new PersistenceError();
+    const session = transaction ? await this.repository.findLatestActiveByUserId(userId, transaction) : await this.getAuthoritative(userId);
     if (!session || session.id !== tripId || (session.revision ?? 0) !== expectedRevision) throw new PersistenceError('conflict');
     const updated = { ...session, itinerary, state: 'editing_itinerary' as const, updatedAt: new Date().toISOString() };
-    await this.save(updated);
+    await this.save(updated, transaction);
     return { ...updated, revision: expectedRevision + 1 };
   }
 
@@ -102,10 +157,10 @@ export class ItinerarySessionService {
   async saveAwaitingPreferences(
     userId: string,
     criteria: ItineraryCriteria,
-    options: { itineraryFormResponseId?: string; originalMessage?: string; profileContext?: Partial<BasicProfileForm> } = {}
+    options: { itineraryFormResponseId?: string; originalMessage?: string; profileContext?: Partial<BasicProfileForm> } = {}, transaction?: PoolClient
   ): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
     const now = new Date();
-    const existing = await this.get(userId);
+    const existing = transaction ? await this.repository.findLatestActiveByUserId(userId, transaction) : await this.get(userId);
     return this.save({
       ...this.baseSession(userId, now, existing),
       criteria,
@@ -117,7 +172,7 @@ export class ItinerarySessionService {
       currentDay: undefined,
       state: 'awaiting_preferences',
       lifecycleStatus: 'active',
-    });
+    }, transaction);
   }
 
   async savePlanning(userId: string, criteria: ItineraryCriteria): Promise<void> {
@@ -135,10 +190,11 @@ export class ItinerarySessionService {
   async saveItinerary(
     userId: string,
     criteria: ItineraryCriteria,
-    itinerary: GeneratedItinerary
+    itinerary: GeneratedItinerary, transaction?: PoolClient
   ): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
     const now = new Date();
-    const existing = await this.get(userId);
+    if (transaction && !(this.repository instanceof PostgresItinerarySessionRepository)) throw new PersistenceError();
+    const existing = transaction ? await this.repository.findLatestActiveByUserId(userId, transaction) : await this.get(userId);
     return this.save({
       ...this.baseSession(userId, now, existing),
       criteria,
@@ -147,7 +203,7 @@ export class ItinerarySessionService {
       currentDay: 1,
       state: 'showing_itinerary',
       lifecycleStatus: 'active',
-    });
+    }, transaction);
   }
 
   async saveEditing(userId: string, criteria: ItineraryCriteria, itinerary: GeneratedItinerary): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
@@ -168,25 +224,64 @@ export class ItinerarySessionService {
   }
 
   async pause(userId: string): Promise<void> {
-    const session = await this.get(userId);
-    if (!session || session.lifecycleStatus === 'paused') return;
-    await this.save({ ...session, lifecycleStatus: 'paused', updatedAt: new Date().toISOString() });
+    void userId;
+    throw new PersistenceError('conflict');
+  }
+
+  async pauseInTransaction(userId: string, id: string, revision: number, transaction: PoolClient, permit?: WorkflowMutationPermit): Promise<void> {
+    consumeWorkflowMutationPermit(permit, { userId, workflow: 'itinerary', operation: 'pause', workflowId: id, expectedRevision: revision, expectedLifecycleStatus: 'active' });
+    if (!(this.repository instanceof PostgresItinerarySessionRepository)) throw new PersistenceError();
+    const session = await this.repository.findLatestActiveByUserId(userId, transaction);
+    if (!session || session.id !== id || (session.revision ?? 0) !== revision || session.lifecycleStatus === 'paused') throw new PersistenceError('conflict');
+    await this.save({ ...session, lifecycleStatus: 'paused', updatedAt: new Date().toISOString() }, transaction);
+  }
+
+  async resumeInTransaction(userId: string, id: string, revision: number, transaction: PoolClient, permit?: WorkflowMutationPermit): Promise<void> {
+    consumeWorkflowMutationPermit(permit, { userId, workflow: 'itinerary', operation: 'resume', workflowId: id, expectedRevision: revision, expectedLifecycleStatus: 'paused' });
+    if (!(this.repository instanceof PostgresItinerarySessionRepository)) throw new PersistenceError();
+    const session = await this.repository.findLatestActiveByUserId(userId, transaction);
+    if (!session || session.id !== id || (session.revision ?? 0) !== revision || session.lifecycleStatus !== 'paused') throw new PersistenceError('conflict');
+    await this.save({ ...session, lifecycleStatus: 'active', updatedAt: new Date().toISOString() }, transaction);
+  }
+
+  async createDraftInTransaction(userId: string, criteria: ItineraryCriteria, options: { originalMessage?: string },
+    transaction: PoolClient, expected: { id: string; revision: number } | null, permit?: WorkflowMutationPermit): Promise<void> {
+    if (!(this.repository instanceof PostgresItinerarySessionRepository)) throw new PersistenceError();
+    const current = await this.repository.findLatestActiveByUserId(userId, transaction);
+    consumeWorkflowMutationPermit(permit, { userId, workflow: 'itinerary', operation: 'create', workflowId: expected?.id ?? null,
+      expectedRevision: expected?.revision ?? null, expectedLifecycleStatus: expected ? (current?.lifecycleStatus ?? 'active') : 'absent' });
+    if (expected ? !current || current.id !== expected.id || (current.revision ?? 0) !== expected.revision : current !== null) throw new PersistenceError('conflict');
+    await this.saveAwaitingPreferences(userId, criteria, options, transaction);
+  }
+
+  async invalidateAfterTransaction(userId: string): Promise<void> {
+    await this.store.deleteKey(this.getKey(userId));
   }
 
   async resume(userId: string): Promise<void> {
-    const session = await this.getAuthoritative(userId);
-    if (!session || session.lifecycleStatus !== 'paused') return;
-    await this.save({ ...session, lifecycleStatus: 'active', updatedAt: new Date().toISOString() });
+    void userId;
+    throw new PersistenceError('conflict');
   }
 
   async applyCriteriaPatch(userId: string, expectedRevision: number, fields: Record<string, unknown>): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
-    const current = await this.repository.findLatestActiveByUserId(userId);
+    return this.applyCriteriaPatchInternal(userId, expectedRevision, fields);
+  }
+
+  async applyCriteriaPatchInTransaction(userId: string, expectedRevision: number, fields: Record<string, unknown>, transaction: PoolClient, permit?: WorkflowMutationPermit): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
+    consumeWorkflowMutationPermit(permit, { userId, workflow: 'itinerary', operation: 'update', workflowId: (await this.repository.findLatestActiveByUserId(userId, transaction))?.id ?? null,
+      expectedRevision, expectedLifecycleStatus: 'active' });
+    if (!(this.repository instanceof PostgresItinerarySessionRepository)) throw new PersistenceError();
+    return this.applyCriteriaPatchInternal(userId, expectedRevision, fields, transaction);
+  }
+
+  private async applyCriteriaPatchInternal(userId: string, expectedRevision: number, fields: Record<string, unknown>, transaction?: PoolClient): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
+    const current = await this.repository.findLatestActiveByUserId(userId, transaction);
     if (!current || (current.revision ?? 0) !== expectedRevision) throw new PersistenceError('conflict');
     const patch = validateCriteria('itinerary', fields);
     const criteria = { ...current.criteria, ...patch };
     validateCriteria('itinerary', Object.fromEntries(Object.entries(criteria).filter(([key]) => canonicalField('itinerary', key))));
     if (Object.entries(patch).every(([key, value]) => JSON.stringify(current.criteria[key as keyof typeof current.criteria]) === JSON.stringify(value))) return { status: 'durable' };
-    await this.save({ ...current, criteria, state: 'awaiting_preferences', itinerary: undefined, updatedAt: new Date().toISOString() });
+    await this.save({ ...current, criteria, state: 'awaiting_preferences', itinerary: undefined, updatedAt: new Date().toISOString() }, transaction);
     return { status: 'durable' };
   }
 
@@ -224,19 +319,23 @@ export class ItinerarySessionService {
     }
   }
 
-  private async save(session: ItinerarySession): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
+  private async save(session: ItinerarySession, transaction?: PoolClient): Promise<import('../storage/Persistence.js').PersistenceOutcome> {
     const expectedRevision = session.revision ?? 0;
     const normalized = normalizeSession(session);
     normalized.revision = expectedRevision + 1;
     try {
-      await this.repository.upsert(normalized, expectedRevision);
+      if (transaction) {
+        if (!(this.repository instanceof PostgresItinerarySessionRepository)) throw new PersistenceError();
+        await this.repository.upsert(normalized, expectedRevision, transaction);
+      } else await this.repository.upsert(normalized, expectedRevision);
     } catch (error) {
       if (error instanceof PersistenceError) {
-        if (error.status === 'conflict') await this.store.deleteKey(this.getKey(session.whatsappUserId)).catch(() => false);
+        if (error.status === 'conflict' && !transaction) await this.store.deleteKey(this.getKey(session.whatsappUserId)).catch(() => false);
         throw error;
       }
       throw new PersistenceError();
     }
+    if (transaction) return { status: 'durable' };
     try { await this.store.setJson(this.getKey(normalized.whatsappUserId), normalized, ITINERARY_SESSION_TTL_SECONDS); }
     catch { return { status: 'degraded', reason: 'Saved durably; active cache unavailable' }; }
     return { status: this.store.isConnected?.() === false ? 'degraded' : 'durable', reason: this.store.isConnected?.() === false ? 'Saved durably; active cache uses memory fallback' : undefined };

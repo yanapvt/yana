@@ -173,6 +173,19 @@ export const itineraryRequestFormSchema = z
         message: 'Departure date must be after arrival date.',
       });
     }
+  })
+  .superRefine(({ children, childAges }, ctx) => {
+    if (!childAges?.trim()) return;
+    const ages = childAges.split(/[,;]+/).map((value) => value.trim());
+    if (ages.some((value) => !/^\d{1,2}$/.test(value) || Number(value) > 17)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['childAges'],
+        message: 'Enter child ages from 0 to 17, separated by commas.' });
+      return;
+    }
+    if (ages.length !== children) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['childAges'],
+        message: 'Enter one age for each child, or leave child ages blank.' });
+    }
   });
 
 export const excursionRequestFormSchema = z.object({

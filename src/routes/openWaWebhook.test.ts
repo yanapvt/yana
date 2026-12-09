@@ -30,7 +30,10 @@ describe('OpenWA webhook reliability', () => {
     const app = express(); app.use(express.json({ verify: (req: any, _res, buf) => { req.rawBody = Buffer.from(buf); } })); app.use(router);
     await new Promise<void>((resolve) => { server = app.listen(0, '127.0.0.1', () => { const address = server.address() as any; baseUrl = `http://127.0.0.1:${address.port}`; resolve(); }); });
   });
-  afterEach(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  afterEach(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    vi.restoreAllMocks();
+  });
   const payload = { event: 'message', data: { id: 'stable-message-1', from: 'test-user@c.us', body: 'hello', type: 'chat' } };
   async function post(body: unknown) { return fetch(`${baseUrl}/webhook/openwa`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); }
 
@@ -97,10 +100,29 @@ describe('OpenWA webhook reliability', () => {
     expect(processInbound).not.toHaveBeenCalled();
   });
   it('returns 503 when shared idempotency is unavailable', async () => {
-    claim.mockResolvedValue('unavailable'); const response = await post(payload); expect(response.status).toBe(503); expect(processInbound).not.toHaveBeenCalled();
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    claim.mockResolvedValue('unavailable'); const response = await post(payload);
+    expect(response.status).toBe(503);
+    expect(processInbound).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledWith('openwa_webhook_idempotency_unavailable', expect.objectContaining({
+      reason: 'durable_claim_unavailable', identitySource: 'normalized_message_id', redacted: true,
+    }));
   });
   it('returns 503 rather than inventing an id for a delivery without a stable id', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     claim.mockResolvedValue('unavailable'); const response = await post({ event: 'message', data: { from: 'test-user@c.us', body: 'hello' } }); expect(response.status).toBe(503);
     expect(claim).not.toHaveBeenCalled(); expect(processInbound).not.toHaveBeenCalled(); expect(sendReply).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledWith('openwa_webhook_idempotency_unavailable', expect.objectContaining({
+      reason: 'missing_event_identity', identitySource: 'missing', redacted: true,
+    }));
+  });
+  it('reports the identity source without logging the provider event ID', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    claim.mockResolvedValue('unavailable');
+    await post({ event: 'message', data: { id: 'private-provider-id', from: '94770000001@c.us', body: 'hello' } });
+    const diagnostic = warning.mock.calls.find(([event]) => event === 'openwa_webhook_idempotency_unavailable');
+    expect(diagnostic?.[1]).toMatchObject({ identitySource: 'normalized_message_id', reason: 'durable_claim_unavailable' });
+    expect(JSON.stringify(diagnostic)).not.toContain('private-provider-id');
+    expect(JSON.stringify(diagnostic)).not.toContain('94770000001');
   });
 });

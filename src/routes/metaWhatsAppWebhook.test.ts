@@ -3,13 +3,13 @@ import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { env } from '../config/environment.js';
 
-const { claim, processInbound, sendReply, recordStatus, recordQuestion } = vi.hoisted(() => ({
+const { claim, processInbound, sendReply, recordStatus, recordQuestion, issuePendingSwitch } = vi.hoisted(() => ({
   claim: vi.fn(), processInbound: vi.fn(), sendReply: vi.fn(),
-  recordStatus: vi.fn(), recordQuestion: vi.fn(),
+  recordStatus: vi.fn(), recordQuestion: vi.fn(), issuePendingSwitch: vi.fn(),
 }));
 vi.mock('../orchestration/ConversationControlPlane.js', () => ({
   getConversationControlPlane: () => ({ recordProviderMessageStatus: recordStatus,
-    recordOutboundQuestion: recordQuestion }),
+    recordOutboundQuestion: recordQuestion, issuePendingSwitchActionIdentities: issuePendingSwitch }),
 }));
 vi.mock('../services/InboundIdempotencyService.js', () => ({
   getInboundIdempotencyService: () => ({ claim }),
@@ -26,6 +26,7 @@ describe('Meta WhatsApp transport', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     claim.mockResolvedValue('new');
+    issuePendingSwitch.mockResolvedValue(null);
     processInbound.mockImplementation(async (message) => ({ inboundMessage: message, reply: 'Saved dining details' }));
     sendReply.mockResolvedValue(true);
     const app = express();
@@ -58,6 +59,8 @@ describe('Meta WhatsApp transport', () => {
       { id: 'wamid.text', from: '94770000001', type: 'text', text: { body: 'Dinner nearby' } },
       { id: 'wamid.button', from: '94770000001', type: 'interactive',
         interactive: { type: 'button_reply', button_reply: { id: 'details 1', title: 'Details' } } },
+      { id: 'wamid.bound-button', from: '94770000001', type: 'interactive',
+        interactive: { type: 'button_reply', button_reply: { id: 'yana1.bound-action.signature', title: 'Details' } } },
       { id: 'wamid.flow', from: '94770000001', type: 'interactive',
         interactive: { type: 'nfm_reply', nfm_reply: { response_json: JSON.stringify({
           flow_token: 'bound-token', location: 'Galle',
@@ -69,11 +72,13 @@ describe('Meta WhatsApp transport', () => {
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ accepted: true });
     }
-    await vi.waitFor(() => expect(processInbound).toHaveBeenCalledTimes(4));
-    await vi.waitFor(() => expect(sendReply).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() => expect(processInbound).toHaveBeenCalledTimes(5));
+    await vi.waitFor(() => expect(sendReply).toHaveBeenCalledTimes(5));
     expect(processInbound.mock.calls.map(([message]) => message.messageId)).toEqual(messages.map((message) => message.id));
-    expect(processInbound.mock.calls[2][0].content).toMatchObject({ type: 'interactive', interactionType: 'flow_reply' });
-    expect(sendReply.mock.calls[3][2]).toEqual({ voice: true });
+    expect(processInbound.mock.calls[2][0].content).toMatchObject({ type: 'interactive', interactionType: 'button_reply',
+      selectedId: 'yana1.bound-action.signature' });
+    expect(processInbound.mock.calls[3][0].content).toMatchObject({ type: 'interactive', interactionType: 'flow_reply' });
+    expect(sendReply.mock.calls[4][2]).toEqual({ voice: true });
   });
 
   it('acknowledges a duplicate without processing or delivery', async () => {
@@ -106,6 +111,22 @@ describe('Meta WhatsApp transport', () => {
     await vi.waitFor(() => expect(recordQuestion).toHaveBeenCalledWith(event,
       'provider_accepted', 'wamid.outbound'));
     await vi.waitFor(() => expect(recordQuestion).toHaveBeenCalledWith(event, 'sent'));
+  });
+
+  it('requests bound switch buttons from ControlPlane after canonical continuation is persisted', async () => {
+    const event = { eventId: 'event-switch-confirm', userId: 'whatsapp:+94770000001',
+      conversationId: 'conversation:user-1', sourceEventId: 'wamid.switch' };
+    processInbound.mockImplementation(async (message) => ({ inboundMessage: message,
+      reply: 'Would you like me to switch to a ride request?', canonicalEvent: event }));
+    issuePendingSwitch.mockResolvedValue({ confirm: 'yana2.confirm-token', decline: 'yana2.decline-token' });
+    const response = await post(payload({ id: 'wamid.switch', from: '94770000001', type: 'text',
+      text: { body: 'I need a ride instead' } }));
+    expect(response.status).toBe(200);
+    await vi.waitFor(() => expect(issuePendingSwitch).toHaveBeenCalledWith(event));
+    await vi.waitFor(() => expect(sendReply).toHaveBeenCalledWith(expect.any(String),
+      'Would you like me to switch to a ride request?', expect.objectContaining({ pendingSwitchButtons: {
+        confirm: 'yana2.confirm-token', decline: 'yana2.decline-token',
+      } })));
   });
 
   it('rejects an invalid signature when a Meta secret is configured', async () => {

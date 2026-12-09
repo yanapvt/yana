@@ -99,7 +99,7 @@ import { getTextToSpeechService, isTextToSpeechEnabled } from '../services/TextT
 import { getConversationOpeningService } from '../services/ConversationOpeningService.js';
 import { CONCIERGE_BUBBLE_SEPARATOR } from '../services/ConciergeConversationService.js';
 import { getWeatherContextService } from '../services/WeatherContextService.js';
-import { getUnfinishedWorkflowReminderService } from '../services/UnfinishedWorkflowReminderService.js';
+import { getUnfinishedWorkflowReminderService, isReminderPreferenceMessage } from '../services/UnfinishedWorkflowReminderService.js';
 import { getOpenWaContactService } from '../services/OpenWaContactService.js';
 import {
   buildHotelCollectionResponse,
@@ -213,7 +213,7 @@ const UNSUPPORTED_MEDIA_MESSAGE =
 interface ConversationDeliveryOptions {
   voicePreferred?: boolean;
   event?: CanonicalConversationEvent;
-  continuationCapture?: { plan?: OrchestrationResult; modelFailure?: boolean };
+  continuationCapture?: { plan?: OrchestrationResult; modelFailure?: boolean; failureOutcome?: 'retryable' | 'rejected' };
   /** Semantic result created by CanonicalMessageProcessor for this exact event. */
   semanticPlan?: OrchestrationResult;
   /** A recognised provider/model failure from the canonical semantic boundary. */
@@ -359,20 +359,31 @@ export async function processCanonicalInboundMessage(
   try {
     return await canonicalProcessor().process(input, async (event, semanticPlan, semanticFailure) => {
     const correlationId = event.correlationId;
-    await getUnfinishedWorkflowReminderService().onInbound(inboundMessage.from).catch(() => undefined);
-    const continuationCapture: { plan?: OrchestrationResult; modelFailure?: boolean } = {};
-    const result = await processNormalizedInboundMessageCore(inboundMessage, correlationId, event, continuationCapture,
+    const authorizedUiAction = typeof event.metadata.authorizedUiAction === 'string'
+      ? event.metadata.authorizedUiAction : undefined;
+    const websiteResultQuestion = event.channel === 'website_ui' && event.eventType === 'text' &&
+      event.payload.action === 'ask_about_result' && event.payload.content && typeof event.payload.content === 'object' &&
+      (event.payload.content as { type?: unknown }).type === 'text'
+      ? event.payload.content as InboundMessage['content'] : undefined;
+    const canonicalInboundMessage: InboundMessage = authorizedUiAction && inboundMessage.content.type === 'interactive'
+      ? { ...inboundMessage, type: 'text', inputType: 'text', content: { type: 'text', body: authorizedUiAction } }
+      : websiteResultQuestion
+        ? { ...inboundMessage, type: 'text', inputType: 'text', content: websiteResultQuestion }
+        : inboundMessage;
+    await getUnfinishedWorkflowReminderService().onInbound(canonicalInboundMessage.from).catch(() => undefined);
+    const continuationCapture: { plan?: OrchestrationResult; modelFailure?: boolean; failureOutcome?: 'retryable' | 'rejected' } = {};
+    const result = await processNormalizedInboundMessageCore(canonicalInboundMessage, correlationId, event, continuationCapture,
       semanticPlan, semanticFailure);
     if (isResetCue(extractMessageText(result.inboundMessage) ?? '')) {
-      await controlPlane().resetContinuation(event);
+      if (!continuationCapture.plan?.conversationResetCommitted) throw new PersistenceError('conflict');
     } else {
       await controlPlane().recordContinuation(event, continuationCapture.plan, result.reply,
-        continuationCapture.modelFailure);
+        continuationCapture.modelFailure, continuationCapture.failureOutcome);
     }
     const messages = new MessageRepository();
-    const historyText = event.metadata.interactionType === 'flow_reply'
+      const historyText = event.metadata.interactionType === 'flow_reply'
       ? 'Submitted restaurant preferences form'
-      : extractMessageText(result.inboundMessage);
+        : extractMessageText(result.inboundMessage);
     try {
       if (historyText) {
          const savedUser = await messages.appendConversationTurn({ traveller: inboundMessage.from, peer: inboundMessage.to,
@@ -385,7 +396,13 @@ export async function processCanonicalInboundMessage(
             inboundMessage.messageId || correlationId, 'provider_accepted');
          if (savedUser === 'absent') throw new Error('Conversation history has no durable traveller');
       }
-    } catch {
+    } catch (error) {
+      console.warn('conversation_history_persist_failed', {
+        correlationId,
+        errorType: error instanceof Error ? error.name : typeof error,
+        ...(process.env.NODE_ENV === 'test' && error instanceof Error ? { errorMessage: error.message } : {}),
+        redacted: true,
+      });
       result.reply += '\n\nI could not save this conversation for later. Please keep the details until we reconnect.';
     }
     await getUnfinishedWorkflowReminderService().scheduleFromReply(
@@ -403,7 +420,7 @@ async function processNormalizedInboundMessageCore(
   inboundMessage: InboundMessage,
   correlationId: string,
   event: CanonicalConversationEvent,
-  continuationCapture: { plan?: OrchestrationResult; modelFailure?: boolean },
+  continuationCapture: { plan?: OrchestrationResult; modelFailure?: boolean; failureOutcome?: 'retryable' | 'rejected' },
   semanticPlan?: OrchestrationResult,
   semanticFailure?: SemanticInterpretationFailure
 ): Promise<{ inboundMessage: InboundMessage; reply: string }> {
@@ -417,6 +434,7 @@ async function processNormalizedInboundMessageCore(
   const voiceInput = await transcribeVoiceInputIfNeeded(inboundMessage, correlationId);
 
   if (voiceInput.status === 'error') {
+    continuationCapture.modelFailure = true;
     return {
       inboundMessage,
       reply: voiceInput.message,
@@ -424,6 +442,26 @@ async function processNormalizedInboundMessageCore(
   }
 
   const userText = extractMessageText(voiceInput.inboundMessage) ?? '';
+  let interpreted = semanticPlan;
+  if (voiceInput.transcript) {
+    try { interpreted = await controlPlane().interpretCanonicalEvent(event, userText); }
+    catch (error) {
+      logConversationInterpretationFailure('conversation_control_interpretation_failed', correlationId, error);
+      continuationCapture.modelFailure = true;
+      continuationCapture.failureOutcome = error instanceof LLMServiceError && error.retryable
+        ? 'retryable' : 'rejected';
+      const retryAfterMs = error instanceof LLMServiceError && error.code === 'PROVIDER_RATE_LIMITED'
+        ? error.providerDetails?.retryAfterMs : undefined;
+      return { inboundMessage: voiceInput.inboundMessage, reply: buildModelFailureReply(undefined, retryAfterMs) };
+    }
+  } else if (event.eventType === 'media') {
+    continuationCapture.modelFailure = true;
+  }
+  if (userText && !interpreted && !semanticFailure) {
+    continuationCapture.modelFailure = true;
+    continuationCapture.failureOutcome = 'retryable';
+    return { inboundMessage: voiceInput.inboundMessage, reply: buildModelFailureReply() };
+  }
   const opening = getConversationOpeningService();
   const isTextMessage = !voiceInput.transcript && voiceInput.inboundMessage.content.type === 'text' && Boolean(userText);
   if (isTextMessage) await opening.markTextActivity(voiceInput.inboundMessage.from);
@@ -454,7 +492,7 @@ async function processNormalizedInboundMessageCore(
     continuationCapture,
     // Audio is deliberately interpreted only after transcription; for text,
     // interactive and UI events this is the plan produced at canonical ingress.
-    semanticPlan: voiceInput.transcript ? undefined : semanticPlan,
+    semanticPlan: interpreted,
     semanticFailure: voiceInput.transcript ? undefined : semanticFailure,
   });
   if (env.features.weatherContextEnabled && /\b(outdoor|hike|hiking|safari|beach|surf|surfing|walking tour|boat|kayak|cycling)\b/i.test(userText)) {
@@ -492,6 +530,11 @@ export async function processInboundMessage(
 ): Promise<string> {
   let inboundText = extractMessageText(inboundMessage);
 
+  if (inboundText && isReminderPreferenceMessage(inboundText)) {
+    return await getUnfinishedWorkflowReminderService().handlePreferenceMessage(inboundMessage.from, inboundText)
+      ?? 'I could not update that reminder preference. Please try again.';
+  }
+
   // `processInboundMessage` remains exported for legacy deterministic test and
   // maintenance callers. Production channel adapters always supply the
   // canonical accepted event; only the legacy compatibility surface may retain
@@ -503,8 +546,41 @@ export async function processInboundMessage(
   // reinterpret the same text. Deterministic form/UI callbacks never enter
   // this text-conversation path.
   if (options.semanticFailure && inboundText) {
-    if (options.continuationCapture) options.continuationCapture.modelFailure = true;
-    return buildModelFailureReply();
+    if (options.continuationCapture) {
+      options.continuationCapture.modelFailure = true;
+      options.continuationCapture.failureOutcome = options.semanticFailure.retryable ? 'retryable' : 'rejected';
+    }
+    // A plain greeting needs no workflow decision. Preserve the normal welcome
+    // when the model is rate-limited or returns an invalid proposal, while
+    // keeping all non-greeting turns fail-closed and non-executable.
+    if (isGreeting(inboundText) && !/^(?:start|menu)$/i.test(inboundText.trim())) {
+      return buildWelcomeMessage(getInboundUserContext(inboundMessage));
+    }
+    return buildModelFailureReply(undefined, options.semanticFailure.retryAfterMs);
+  }
+
+  // Canonical Reset is already committed by CORE/ControlPlane before this
+  // response handler runs. Return its confirmation before the profile gate or
+  // any legacy collection branch can replace the reply after a successful
+  // reset transaction.
+  if (options.event && options.semanticPlan?.conversationResetCommitted &&
+      inboundText !== null && isResetCue(inboundText)) {
+    if (options.continuationCapture) options.continuationCapture.plan = options.semanticPlan;
+    return resetConversation(inboundMessage.from, getInboundUserContext(inboundMessage), true, correlationId);
+  }
+
+  // A canonical switch is valid only after the ControlPlane transaction has
+  // committed. Check before any legacy response shortcut or lifecycle write.
+  if (options.event && options.semanticPlan?.decision.action === 'switch_flow') {
+    if (!options.semanticPlan.atomicWorkflowCommitted) {
+      if (options.continuationCapture) {
+        options.continuationCapture.modelFailure = true;
+        options.continuationCapture.failureOutcome = 'retryable';
+      }
+      return buildModelFailureReply(options.semanticPlan.context.activeSession?.flow);
+    }
+    if (options.continuationCapture) options.continuationCapture.plan = options.semanticPlan;
+    return workflowTransitionReply(options.semanticPlan);
   }
 
   if (legacyDirectCaller && inboundText) {
@@ -558,22 +634,9 @@ export async function processInboundMessage(
   }
 
   if (legacyDirectCaller) {
-    const reminderPreferenceReply = await getUnfinishedWorkflowReminderService()
-      .handlePreferenceMessage(inboundMessage.from, inboundText).catch(() => null);
-    if (reminderPreferenceReply) return reminderPreferenceReply;
     const memoryConsentReply = await handleTravellerMemoryConsent(inboundMessage.from, inboundText);
     if (memoryConsentReply) return memoryConsentReply;
-    if (isResetCue(inboundText)) return resetConversation(inboundMessage.from, userContext);
-    if (/^(?:maybe later|later|not now)$/i.test(inboundText.trim())) {
-      const paused = await pauseActiveOutboundSearches(inboundMessage.from);
-      return paused
-        ? 'Of course. I’ve paused your current request and kept its saved details. Ask me anything else, or say “resume” when you are ready.'
-        : 'Of course. Tell me whenever you would like to continue.';
-    }
-    if (isResumeConversationCue(inboundText) && (!isResumeCue(inboundText) || /^resume$/i.test(inboundText.trim()))) {
-      const resumedReply = await resumeConversation(inboundMessage.from);
-      if (resumedReply) return resumedReply;
-    }
+    if (isResetCue(inboundText)) return resetConversation(inboundMessage.from, userContext, false, correlationId);
   }
 
   console.log('inbound_user_context', {
@@ -605,7 +668,11 @@ export async function processInboundMessage(
   };
   let orchestrationPlan = options.semanticPlan ?? await controlPlane().plan(conversationControlInput);
   if (options.continuationCapture) options.continuationCapture.plan = orchestrationPlan;
-  if (!orchestrationPlan.interpretation) {
+  // A deterministic explicit Reset plan intentionally has no model
+  // interpretation. Do not fall back to a second LLM call here: the
+  // ControlPlane has already classified and authorized the control command.
+  if (!orchestrationPlan.interpretation &&
+      !(orchestrationPlan.analysis.role === 'command' && orchestrationPlan.analysis.command === 'reset')) {
     try {
       orchestrationPlan = await controlPlane().interpret(conversationControlInput);
       if (options.continuationCapture) options.continuationCapture.plan = orchestrationPlan;
@@ -615,6 +682,32 @@ export async function processInboundMessage(
       if (isOpeningGreeting(inboundText, orchestrationPlan.context)) return buildWelcomeMessage(userContext);
       return buildModelFailureReply(orchestrationPlan.context.activeSession?.flow);
     }
+  }
+  if (options.event && orchestrationPlan.decision.action === 'switch_flow') {
+    if (!orchestrationPlan.atomicWorkflowCommitted) {
+      if (options.continuationCapture) {
+        options.continuationCapture.modelFailure = true;
+        options.continuationCapture.failureOutcome = 'retryable';
+      }
+      return buildModelFailureReply(orchestrationPlan.context.activeSession?.flow);
+    }
+    return workflowTransitionReply(orchestrationPlan);
+  }
+  if (options.event && orchestrationPlan.atomicWorkflowCommitted &&
+      orchestrationPlan.decision.action === 'continue_flow' &&
+      (orchestrationPlan.decision.transitionMode === 'resume' ||
+        Object.keys(orchestrationPlan.decision.entities).length > 0 ||
+        Boolean(orchestrationPlan.decision.sessionPatch))) {
+    // The authoritative transaction has already applied this workflow
+    // transition. Do not let legacy form/restore handlers write it again.
+    return workflowTransitionReply(orchestrationPlan);
+  }
+  // A greeting is a safe conversational turn even when the model cannot
+  // classify it. Do not turn a simple hello into an unrelated clarification,
+  // reopen saved results, or consume a pending workflow question.
+  if (isGreeting(inboundText) && !/^(?:start|menu)$/i.test(inboundText.trim())) {
+    if (isOpeningGreeting(inboundText, orchestrationPlan.context)) return buildWelcomeMessage(userContext);
+    return orchestrationPlan.interpretation?.responseText || 'Hello again. What would you like to explore?';
   }
   const canonicalCommand = canonicalCommandText(orchestrationPlan);
   if (canonicalCommand) {
@@ -630,21 +723,25 @@ export async function processInboundMessage(
     redacted: true,
   });
 
-  // These are bounded, explicit journey controls. They are deliberately
-  // consumed only after the canonical semantic decision is available, so a
-  // shortcut cannot bypass a failed or contradictory interpretation. Reset
-  // remains a security/state-boundary exception; pause/resume act only on the
-  // server-owned workflow state.
-  if (isResetCue(inboundText)) return resetConversation(inboundMessage.from, userContext);
-  if (/^(?:maybe later|later|not now)$/i.test(inboundText.trim())) {
-    const paused = await pauseActiveOutboundSearches(inboundMessage.from);
-    return paused
-      ? 'Of course. I’ve paused your current request and kept its saved details. Ask me anything else, or say “resume” when you are ready.'
-      : 'Of course. Tell me whenever you would like to continue.';
-  }
-  if (isResumeConversationCue(inboundText) && (!isResumeCue(inboundText) || /^resume$/i.test(inboundText.trim()))) {
-    const resumedReply = await resumeConversation(inboundMessage.from);
-    if (resumedReply) return resumedReply;
+  // Reset clears conversational context only. Workflow lifecycle changes are
+  // committed by the authorized ControlPlane transition below.
+  if (isResetCue(inboundText)) return resetConversation(inboundMessage.from, userContext,
+    Boolean(options.event && orchestrationPlan.conversationResetCommitted), correlationId);
+
+  // Event-less compatibility callers may answer questions, but they cannot
+  // create or advance a durable workflow. Canonical lifecycle proposals must
+  // already have been committed by CORE/ControlPlane before delivery reaches
+  // the legacy response handlers below.
+  const eventlessNonConversationalAction = !options.event &&
+    !['answer_general_question', 'answer_smalltalk', 'no_op'].includes(orchestrationPlan.decision.action);
+  const testOnlyLegacyFallback = env.nodeEnv === 'test' &&
+    process.env.LEGACY_CONVERSATION_ROUTING_FALLBACK === 'true';
+  if (!testOnlyLegacyFallback && (eventlessNonConversationalAction ||
+      (!options.event && requiresCommittedWorkflowTransition(orchestrationPlan)) ||
+      (options.event && requiresAtomicCriteriaTransition(orchestrationPlan) && !orchestrationPlan.atomicWorkflowCommitted))) {
+    return orchestrationPlan.interpretation?.question ||
+      orchestrationPlan.interpretation?.responseText ||
+      'I can continue that request once it has been confirmed through the conversation flow. Please resend what you would like to do.';
   }
 
   // These independently-authorised support operations may only run after CORE
@@ -655,9 +752,6 @@ export async function processInboundMessage(
   if (isFlightServiceRequestMessage(inboundText) && orchestrationPlan.decision.targetFlow === 'none') {
     return buildUnsupportedFlightServiceReply();
   }
-  const reminderPreferenceReply = await getUnfinishedWorkflowReminderService()
-    .handlePreferenceMessage(inboundMessage.from, inboundText).catch(() => null);
-  if (reminderPreferenceReply && orchestrationPlan.decision.targetFlow === 'none') return reminderPreferenceReply;
   const memoryConsentReply = await handleTravellerMemoryConsent(inboundMessage.from, inboundText);
   if (memoryConsentReply && orchestrationPlan.decision.targetFlow === 'none') return memoryConsentReply;
 
@@ -666,13 +760,18 @@ export async function processInboundMessage(
   // delivery coordinator performs the deterministic operation.
   if (orchestrationPlan.decision.action === 'handle_command' &&
       orchestrationPlan.analysis.command === 'reset') {
-    return resetConversation(inboundMessage.from, userContext);
+      return resetConversation(inboundMessage.from, userContext, false, correlationId);
   }
-  if (orchestrationPlan.decision.action === 'handle_command' &&
-      orchestrationPlan.analysis.command === 'status' &&
-      isResumeConversationCue(inboundText)) {
-    const resumedReply = await resumeConversation(inboundMessage.from);
-    if (resumedReply) return resumedReply;
+  if (options.event && orchestrationPlan.decision.action === 'pause_flow') {
+    if (!orchestrationPlan.atomicWorkflowCommitted) {
+      if (options.continuationCapture) {
+        options.continuationCapture.modelFailure = true;
+        options.continuationCapture.failureOutcome = 'retryable';
+      }
+      return buildModelFailureReply(orchestrationPlan.context.activeSession?.flow);
+    }
+    return orchestrationPlan.interpretation?.responseText ||
+      'I have paused that request. You can return to it whenever you are ready.';
   }
 
   if (orchestrationPlan.decision.action === 'ask_clarifying_question' &&
@@ -693,16 +792,15 @@ export async function processInboundMessage(
     orchestrationPlan.decision.action === 'pause_flow' ||
     (!orchestrationPlan.interpretation && isStopConversationCue(inboundText))
   ) {
-    await pauseActiveOutboundSearches(inboundMessage.from);
     return withMemoryConfirmation(
       orchestrationPlan.interpretation?.responseText ||
-      'Of course. I have paused this request and kept your saved details. Say “show results” when you want to continue, or ask me for something else.'
+      'I can keep your current request available. What would you like to do next?'
     );
   }
 
-  let correctedFieldsSaved = false;
+  let correctedFieldsSaved = Boolean(orchestrationPlan.atomicWorkflowCommitted);
   if (
-    orchestrationPlan.interpretation &&
+    !correctedFieldsSaved && orchestrationPlan.atomicWorkflowCommitted && orchestrationPlan.interpretation &&
     orchestrationPlan.memoryUpdate.shouldPersist &&
     orchestrationPlan.context.activeSession &&
     !isTransactionalWorkflowState(orchestrationPlan.context.activeSession.state) &&
@@ -779,14 +877,11 @@ export async function processInboundMessage(
     if (orchestrationPlan.decision.reason === 'Save a location answer before starting discovery.' ||
         orchestrationPlan.decision.reason === 'Save a preference before starting discovery.' ||
         orchestrationPlan.decision.reason === 'Create or update a discovery draft without executing a provider search.') {
-      if (legacyDirectCaller && orchestrationPlan.decision.targetFlow === 'hotel' &&
-          !orchestrationPlan.context.activeSession && isHotelRequestMessage(userMessage) &&
-          !isBookingIntentCue(userMessage)) {
-        return withMemoryConfirmation(await startFreshHotelSearch(inboundMessage.from, userMessage,
-          validateCriteria('hotel', orchestrationPlan.decision.entities, false) as HotelSearchCriteria));
-      }
-      if (!orchestrationPlan.context.activeSession && Object.keys(orchestrationPlan.decision.entities).length > 0) {
-        await saveAwaitingSearchDetails(inboundMessage.from, userMessage, orchestrationPlan);
+      if (!orchestrationPlan.atomicWorkflowCommitted && !orchestrationPlan.context.activeSession && Object.keys(orchestrationPlan.decision.entities).length > 0) {
+        if (options.event) {
+          if (options.continuationCapture) { options.continuationCapture.modelFailure = true; options.continuationCapture.failureOutcome = 'retryable'; }
+          return buildModelFailureReply();
+        }
       }
       return withMemoryConfirmation(orchestrationPlan.interpretation.responseText ??
         discoveryDraftReply(orchestrationPlan));
@@ -796,8 +891,11 @@ export async function processInboundMessage(
           (!orchestrationPlan.interpretation.proposedAction &&
             (orchestrationPlan.interpretation.suggestedAction === 'ask_missing' ||
               orchestrationPlan.interpretation.suggestedAction === 'execute_tool')))) {
-      if (!orchestrationPlan.context.activeSession && Object.keys(orchestrationPlan.decision.entities).length > 0) {
-        await saveAwaitingSearchDetails(inboundMessage.from, userMessage, orchestrationPlan);
+      if (!orchestrationPlan.atomicWorkflowCommitted && !orchestrationPlan.context.activeSession && Object.keys(orchestrationPlan.decision.entities).length > 0) {
+        if (options.event) {
+          if (options.continuationCapture) { options.continuationCapture.modelFailure = true; options.continuationCapture.failureOutcome = 'retryable'; }
+          return buildModelFailureReply();
+        }
       }
       return withMemoryConfirmation(orchestrationPlan.interpretation.responseText ||
         new PromptService().missingFieldQuestion(orchestrationPlan.decision.missingFields[0]));
@@ -813,9 +911,12 @@ export async function processInboundMessage(
     // created through the same allow-listed session writers.  Do not hand the
     // turn to a vertical handler merely because it has its own missing-field
     // dialogue implementation.
-    if (!orchestrationPlan.context.activeSession && orchestrationPlan.decision.sessionPatch &&
+    if (!orchestrationPlan.atomicWorkflowCommitted && !orchestrationPlan.context.activeSession && orchestrationPlan.decision.sessionPatch &&
         Object.keys(orchestrationPlan.decision.entities).length > 0) {
-      await saveAwaitingSearchDetails(inboundMessage.from, userMessage, orchestrationPlan);
+      if (options.event) {
+        if (options.continuationCapture) { options.continuationCapture.modelFailure = true; options.continuationCapture.failureOutcome = 'retryable'; }
+        return buildModelFailureReply();
+      }
     }
     return withMemoryConfirmation(orchestrationPlan.interpretation.responseText ||
       (orchestrationPlan.decision.missingFields.length
@@ -868,13 +969,18 @@ export async function processInboundMessage(
   }
 
   if (orchestrationPlan.decision.action === 'switch_flow') {
-    const switchedReply = await handleValidatedServiceSwitch(
+    if (options.event) {
+      if (options.continuationCapture) {
+        options.continuationCapture.modelFailure = true;
+        options.continuationCapture.failureOutcome = 'retryable';
+      }
+      return buildModelFailureReply(orchestrationPlan.context.activeSession?.flow);
+    }
+    const switchedReply = await handleEventlessServiceSwitch(
       orchestrationPlan,
       inboundMessage.from,
-      inboundMessage.to,
       userMessage,
-      correlationId,
-      options
+      { event: undefined }
     );
     if (switchedReply) {
       return withMemoryConfirmation(withConversationalLead(switchedReply, orchestrationPlan));
@@ -887,11 +993,14 @@ export async function processInboundMessage(
   // Keyword-based service switches are a compatibility path for turns that
   // were not interpreted. A validated interpretation owns conversational
   // meaning, including whether a service mention is only a side question.
+  // A test flag must never turn an unapproved semantic proposal into a
+  // vertical lifecycle write. Compatibility responses remain available above,
+  // while workflow changes require the canonical CORE grant in production too.
+  // The legacy router is retained only for explicitly opted-in compatibility
+  // tests. Production configuration rejects this flag, and canonical channel
+  // adapters always provide an event and use the ControlPlane decision.
   const allowLegacyRouting = env.nodeEnv === 'test' &&
-    process.env.LEGACY_CONVERSATION_ROUTING_FALLBACK === 'true' &&
-    orchestrationPlan.decision.action === 'ask_clarifying_question' &&
-    Boolean(orchestrationPlan.interpretation &&
-      orchestrationPlan.interpretation.confidence < env.llm.confidenceThreshold);
+    process.env.LEGACY_CONVERSATION_ROUTING_FALLBACK === 'true';
   const mayRunFormGate = (flow: string): boolean =>
     (env.nodeEnv === 'test' && !orchestrationPlan.interpretation) || allowLegacyRouting ||
     (Boolean(orchestrationPlan.interpretation) && orchestrationPlan.decision.action === 'send_form' &&
@@ -920,7 +1029,7 @@ export async function processInboundMessage(
       correlationId,
       options,
     },
-    { requireActiveFlow: true, allowLegacyContinuation: legacyDirectCaller }
+    { requireActiveFlow: true }
   );
   if (orchestratedContinuation.handled && orchestratedContinuation.reply) {
     return withMemoryConfirmation(orchestratedContinuation.reply);
@@ -998,7 +1107,7 @@ export async function processInboundMessage(
   }
 
   if (conversationRoute.action === 'reset_current_flow') {
-    return resetConversation(inboundMessage.from, userContext);
+    return resetConversation(inboundMessage.from, userContext, false, correlationId);
   }
 
   const hotelContinuation = orchestrationPlan.decision.targetFlow !== 'hotel'
@@ -1013,7 +1122,7 @@ export async function processInboundMessage(
       correlationId,
       options,
     },
-    { requireActiveFlow: true, allowLegacyContinuation: legacyDirectCaller }
+    { requireActiveFlow: true }
   );
   if (hotelContinuation.handled && hotelContinuation.reply) {
     return withMemoryConfirmation(hotelContinuation.reply);
@@ -1305,20 +1414,26 @@ function discoveryDraftReply(plan: OrchestrationResult): string {
   return 'Would you like me to show you a few options?';
 }
 
-async function handleValidatedServiceSwitch(
+function workflowTransitionReply(plan: OrchestrationResult): string {
+  const missingField = plan.decision.missingFields[0];
+  if (missingField) return new PromptService().missingFieldQuestion(missingField);
+  return plan.interpretation?.responseText || discoveryDraftReply(plan);
+}
+
+async function handleEventlessServiceSwitch(
   plan: OrchestrationResult,
   userId: string,
-  outboundFrom: string,
   userMessage: string,
-  correlationId: string,
-  options: ConversationDeliveryOptions
+  boundary: { event: undefined }
 ): Promise<string | null> {
-    // A switch establishes a new CORE-owned draft and pauses the prior task
-    // through saveAwaitingSearchDetails/clearCompetingSearchSessions. It never
-    // doubles as provider-search authority: a later execute_search decision is
-    // required after the traveller asks to see options.
-    await controlPlane().transitionToDraft(userId, plan, userMessage);
-    return plan.interpretation?.responseText || discoveryDraftReply(plan);
+    void userId;
+    void userMessage;
+    void boundary;
+    // Event-less compatibility can explain the request, but cannot mutate a
+    // workflow. Creation/switching must be authorized by canonical CORE.
+    if (!plan.atomicWorkflowCommitted) return plan.interpretation?.responseText ||
+      'I can help start that request. Please send it again so I can confirm and save it safely.';
+    return workflowTransitionReply(plan);
 }
 
 async function handlePendingRestaurantLocationConfirmation(
@@ -1373,6 +1488,17 @@ function isTransactionalWorkflowState(state?: string): boolean {
   return Boolean(state && /(?:booking|reservation|payment|provider|handoff|confirmed|cancel)/i.test(state));
 }
 
+function requiresCommittedWorkflowTransition(plan: OrchestrationResult): boolean {
+  if (['switch_flow', 'pause_flow', 'execute_search', 'send_form'].includes(plan.decision.action)) return true;
+  return requiresAtomicCriteriaTransition(plan);
+}
+
+function requiresAtomicCriteriaTransition(plan: OrchestrationResult): boolean {
+  return plan.decision.action === 'continue_flow' && plan.decision.targetFlow !== 'none' &&
+    plan.decision.targetFlow !== 'profile' &&
+    (Object.keys(plan.decision.entities).length > 0 || Boolean(plan.decision.sessionPatch));
+}
+
 function buildIntentClarificationReply(): string {
   return 'I’d be happy to help with your travel plans. Are you looking for things to do or excursions, a hotel, restaurants, transport, a full trip plan, or local recommendations? Tell me what sounds useful and I’ll guide you from there.';
 }
@@ -1392,8 +1518,12 @@ function logConversationInterpretationFailure(event: string, correlationId: stri
   });
 }
 
-function buildModelFailureReply(flow?: string): string {
+function buildModelFailureReply(flow?: string, retryAfterMs?: number): string {
   const current = flow ? ` I've kept your current request for ${flow}.` : '';
+  if (typeof retryAfterMs === 'number' && retryAfterMs > 0) {
+    const seconds = Math.max(1, Math.ceil(Math.min(retryAfterMs, 60_000) / 1000));
+    return `I'm temporarily unable to prepare that reply because the service is busy.${current} Your conversation details are being kept. Please try again in about ${seconds} seconds.`;
+  }
   return `I'm sorry, I couldn't process that just now.${current} Please resend your message in a moment.`;
 }
 
@@ -2749,49 +2879,41 @@ async function clearCompetingSearchSessions(
   userId: string,
   activeType: 'hotel' | 'restaurant' | 'excursion' | 'logistics' | 'itinerary'
 ): Promise<void> {
-  await controlPlane().pauseCompetingWorkflows(userId, activeType);
+  void activeType;
+  // Clear only the legacy transient intake buffer. Durable workflow lifecycle
+  // belongs to the canonical ControlPlane transaction.
   if (activeType !== 'hotel') await getHotelIntakeService().clear(userId);
 }
 
 async function resetConversation(
   userId: string,
-  userContext: InboundUserContext
+  userContext: InboundUserContext,
+  savedRequestsPaused = false,
+  correlationId?: string
 ): Promise<string> {
-  await getHotelIntakeService().clear(userId);
-  // Reset only the active conversation. Keep durable journey snapshots,
-  // selected options, and any provider/booking receipts available for resume.
-  await pauseActiveOutboundSearches(userId);
-  await getPendingRequestService().clearProfileGateRequest(userId);
-  await getTravelJourneyStateService().clear(userId);
+  // The ControlPlane owns durable workflow reset. These are only disposable
+  // intake/UI hints; a cache outage after the PostgreSQL commit must not make
+  // the successful reset look rolled back to the traveller.
+  const cleanup = [
+    ['hotel_intake', () => getHotelIntakeService().clear(userId)],
+    ['profile_gate', () => getPendingRequestService().clearProfileGateRequest(userId)],
+    ['travel_journey', () => getTravelJourneyStateService().clear(userId)],
+  ] as const;
+  await Promise.all(cleanup.map(async ([stage, clear]) => {
+    try { await clear(); }
+    catch (error) {
+      console.warn('conversation_reset_cache_cleanup_failed', {
+        stage, correlationId, errorType: error instanceof Error ? error.name : 'UnknownError', redacted: true,
+      });
+    }
+  }));
 
   const profile = await getProfileService().getProfile(userId);
   const greeting = buildWelcomeMessage({ ...userContext,
     profileName: profile?.form.preferredName || userContext.profileName });
-  return `${greeting}\n\nYour saved requests are paused. Say "where were we" whenever you would like to resume one.`;
-}
-
-async function pauseActiveOutboundSearches(userId: string): Promise<boolean> {
-  const hotelService = getHotelSearchSessionService();
-  const restaurantService = getRestaurantSearchSessionService();
-  const excursionService = getExcursionSearchSessionService();
-  const logisticsService = getLogisticsSearchSessionService();
-  const [hotel, restaurant, excursion, logistics, itinerary] = await Promise.all([
-    hotelService.get(userId),
-    restaurantService.get(userId),
-    excursionService.get(userId),
-    logisticsService.get(userId),
-    getItinerarySessionService().get(userId),
-  ]);
-  const active = [hotel, restaurant, excursion, logistics, itinerary]
-    .some((session) => session && session.lifecycleStatus !== 'paused');
-  if (hotel?.lifecycleStatus !== 'paused' && hotel) await hotelService.pauseOutbound(userId);
-  await Promise.all([
-    restaurant && restaurant.lifecycleStatus !== 'paused' ? restaurantService.pause(userId) : Promise.resolve(),
-    excursion && excursion.lifecycleStatus !== 'paused' ? excursionService.pause(userId) : Promise.resolve(),
-    logistics && logistics.lifecycleStatus !== 'paused' ? logisticsService.pause(userId) : Promise.resolve(),
-    itinerary && itinerary.lifecycleStatus !== 'paused' ? getItinerarySessionService().pause(userId) : Promise.resolve(),
-  ]);
-  return active;
+  return savedRequestsPaused
+    ? `${greeting}\n\nYour conversation context has been reset. Your saved requests are paused and remain available if you want to continue them.`
+    : `${greeting}\n\nYour conversation context has been reset. Saved requests remain available if you want to continue them.`;
 }
 
 async function synchronizeTravelJourneyState(userId: string, userText: string): Promise<void> {
@@ -2878,92 +3000,6 @@ function inferJourneyService(message: string): JourneyService | undefined {
   if (isLogisticsRequestMessage(message)) return 'transport';
   if (isItineraryRequestMessage(message)) return 'itinerary';
   return undefined;
-}
-
-async function resumeConversation(userId: string): Promise<string | null> {
-  type ResumeCandidate = {
-    flow: string;
-    session: { lifecycleStatus?: 'active' | 'paused'; updatedAt: string; state: string; stage: string; location?: string };
-    resume: () => Promise<void>;
-  };
-  const asCandidate = <T extends { lifecycleStatus?: 'active' | 'paused'; updatedAt: string; state: string; criteria: object; stage?: string }>(
-    flow: string,
-    session: T,
-    resume: () => Promise<void>
-  ): ResumeCandidate => {
-    const location = (session.criteria as Record<string, unknown>).location;
-    return { flow, session: { lifecycleStatus: session.lifecycleStatus, updatedAt: session.updatedAt,
-      state: session.state, stage: session.stage ?? session.state,
-      location: typeof location === 'string' ? location : undefined }, resume };
-  };
-  const [hotel, restaurant, excursion, logistics, itinerary] = await Promise.all([
-    getHotelSearchSessionService().getAuthoritative(userId),
-    getRestaurantSearchSessionService().getAuthoritative(userId),
-    getExcursionSearchSessionService().getAuthoritative(userId),
-    getLogisticsSearchSessionService().getAuthoritative(userId),
-    getItinerarySessionService().getAuthoritative(userId),
-  ]);
-  const candidates: ResumeCandidate[] = [
-    hotel && hotel.state !== 'reset' ? asCandidate('hotel', hotel, () => getHotelSearchSessionService().resume(userId)) : null,
-    restaurant && restaurant.state !== 'reset' ? asCandidate('restaurant', restaurant, () => getRestaurantSearchSessionService().resume(userId)) : null,
-    excursion && excursion.state !== 'reset' ? asCandidate('excursion', excursion, () => getExcursionSearchSessionService().resume(userId)) : null,
-    logistics && logistics.state !== 'reset' ? asCandidate('transport', logistics, () => getLogisticsSearchSessionService().resume(userId)) : null,
-    itinerary && itinerary.state !== 'completed' ? asCandidate('itinerary', itinerary, () => getItinerarySessionService().resume(userId)) : null,
-  ].filter((candidate): candidate is ResumeCandidate => candidate !== null);
-  let selected = candidates.find((candidate) => candidate.session.lifecycleStatus !== 'paused');
-  if (!selected) {
-    selected = candidates
-      .filter((candidate) => candidate.session.lifecycleStatus === 'paused')
-      .sort((left, right) => Date.parse(right.session.updatedAt) - Date.parse(left.session.updatedAt))[0];
-    if (selected) await selected.resume();
-  }
-
-  if (selected && selected.flow !== 'hotel') {
-    const location = selected.session.location ? ` for ${selected.session.location}` : '';
-    const stage = selected.session.stage ?? selected.session.state;
-    const next = stage === 'searching' ? 'I am still checking the options and will send them here.'
-      : stage === 'results' || stage === 'showing_results' ? 'Say “show results” to see the saved options.'
-        : 'Your saved details are ready to continue.';
-    return `I’ve resumed your ${selected.flow} request${location}. ${next}`;
-  }
-
-  const hotelSession = await getHotelSearchSessionService().get(userId);
-
-  if (!hotelSession) {
-    return restoreLatestHotelRequest(userId);
-  }
-
-  if (hotelSession.stage === 'awaiting_preferences') {
-    if (!hasCompleteHotelCriteria(hotelSession.criteria)) {
-      return restoreLatestHotelRequest(userId);
-    }
-
-    return buildHotelPreferencePrompt(hotelSession.criteria);
-  }
-
-  if (hotelSession.stage === 'searching') {
-    return 'I am still checking the best hotel matches for you. I will send the options here as soon as they are ready.';
-  }
-
-  const firstPage = hotelSession.results.slice(0, 3);
-  if (firstPage.length === 0) {
-    return null;
-  }
-
-  const nextOffset = Math.min(3, hotelSession.results.length);
-  await getHotelSearchSessionService().saveResults(
-    userId,
-    hotelSession.criteria,
-    hotelSession.results,
-    nextOffset
-  );
-
-  return hotelSearchFlow().buildBrowseResultsPageReply(
-    hotelSession.criteria,
-    firstPage,
-    nextOffset,
-    hotelSession.results.length
-  );
 }
 
 async function restoreLatestHotelRequest(userId: string): Promise<string | null> {
@@ -3065,17 +3101,14 @@ async function searchHotelsAndNotify(
 
     if (hotelSearchResult.browseResponse?.results.length) {
       const firstPage = hotelSearchResult.browseResponse.results.slice(0, 3);
-      const delivered = await getWhatsAppOutboundService().sendWhatsAppMessages(
+      await saveHotelSearchResults(userId, criteria, hotelSearchResult,
+        Math.min(3, hotelSearchResult.browseResponse.results.length));
+      const delivered = await sendResultMessagesToWhatsApp(
         userId,
         buildHotelResultCardReply(criteria, firstPage, hotelSearchResult.reply),
         { voice: options.voicePreferred, from: outboundFrom, shouldContinue }
       );
-      await saveHotelSearchResults(
-        userId,
-        criteria,
-        hotelSearchResult,
-        delivered ? Math.min(3, hotelSearchResult.browseResponse.results.length) : 0
-      );
+      if (!delivered) await saveHotelSearchResults(userId, criteria, hotelSearchResult, 0);
       return;
     }
 
@@ -3139,17 +3172,14 @@ async function searchRestaurantsAndNotify(
 
     if (restaurantSearchResult.browseResponse?.results.length) {
       const firstPage = restaurantSearchResult.browseResponse.results.slice(0, 3);
-      const delivered = await getWhatsAppOutboundService().sendWhatsAppMessages(
+      await saveRestaurantSearchResults(userId, criteria, restaurantSearchResult,
+        Math.min(3, restaurantSearchResult.browseResponse.results.length));
+      const delivered = await sendResultMessagesToWhatsApp(
         userId,
         buildRestaurantResultCardReply(criteria, firstPage),
         { voice: options.voicePreferred, from: outboundFrom, shouldContinue }
       );
-      await saveRestaurantSearchResults(
-        userId,
-        criteria,
-        restaurantSearchResult,
-        delivered ? Math.min(3, restaurantSearchResult.browseResponse.results.length) : 0
-      );
+      if (!delivered) await saveRestaurantSearchResults(userId, criteria, restaurantSearchResult, 0);
       return;
     }
 
@@ -3186,36 +3216,6 @@ async function searchRestaurants(
   });
   if (snapshot?.id) searchSnapshots.set(result, { id: snapshot.id, revision: snapshot.revision ?? 0 });
   return result;
-}
-
-async function saveAwaitingSearchDetails(
-  userId: string,
-  originalMessage: string,
-  plan: OrchestrationResult
-): Promise<void> {
-  const fields = plan.decision.sessionPatch?.collectedFields ?? plan.decision.entities;
-  const options = { originalMessage };
-  switch (plan.decision.targetFlow) {
-    case 'hotel':
-      await clearCompetingSearchSessions(userId, 'hotel');
-      await getHotelSearchSessionService().saveAwaitingPreferences(userId, fields as HotelSearchCriteria, options);
-      return;
-    case 'restaurant':
-      await clearCompetingSearchSessions(userId, 'restaurant');
-      await getRestaurantSearchSessionService().saveAwaitingPreferences(userId, fields as RestaurantSearchCriteria, options);
-      return;
-    case 'excursion':
-      await clearCompetingSearchSessions(userId, 'excursion');
-      await getExcursionSearchSessionService().saveAwaitingPreferences(userId, fields as ExcursionSearchCriteria, options);
-      return;
-    case 'logistics':
-      await clearCompetingSearchSessions(userId, 'logistics');
-      await getLogisticsSearchSessionService().saveAwaitingPreferences(userId, fields as LogisticsSearchCriteria, options);
-      return;
-    case 'itinerary':
-      await clearCompetingSearchSessions(userId, 'itinerary');
-      await getItinerarySessionService().saveAwaitingPreferences(userId, fields as ItineraryCriteria, options);
-  }
 }
 
 async function executeValidatedSearch(
@@ -3345,11 +3345,13 @@ async function searchExcursionsAndNotify(
 
     if (excursionSearchResult.browseResponse?.results.length) {
       const firstPage = excursionSearchResult.browseResponse.results.slice(0, 3);
+      await saveExcursionSearchResults(userId, criteria, excursionSearchResult,
+        Math.min(3, excursionSearchResult.browseResponse.results.length));
       const outbound = getWhatsAppOutboundService();
       let delivered = false;
 
       try {
-        delivered = await outbound.sendWhatsAppMessages(
+        delivered = await sendResultMessagesToWhatsApp(
           userId,
           buildExcursionResultCardReply(criteria, firstPage),
           { voice: options.voicePreferred, from: outboundFrom, shouldContinue }
@@ -3370,12 +3372,7 @@ async function searchExcursionsAndNotify(
         }
       }
 
-      await saveExcursionSearchResults(
-        userId,
-        criteria,
-        excursionSearchResult,
-        delivered ? Math.min(3, excursionSearchResult.browseResponse.results.length) : 0
-      );
+      if (!delivered) await saveExcursionSearchResults(userId, criteria, excursionSearchResult, 0);
       return;
     }
 
@@ -3474,17 +3471,14 @@ async function searchLogisticsAndNotify(
 
     if (logisticsSearchResult.options?.length) {
       const firstPage = logisticsSearchResult.options.slice(0, 3);
-      const delivered = await getWhatsAppOutboundService().sendWhatsAppMessages(
+      await saveLogisticsSearchResults(userId, criteria, logisticsSearchResult,
+        Math.min(3, logisticsSearchResult.options.length));
+      const delivered = await sendResultMessagesToWhatsApp(
         userId,
         buildLogisticsResultCardReply(criteria, firstPage),
         { voice: options.voicePreferred, from: outboundFrom, shouldContinue }
       );
-      await saveLogisticsSearchResults(
-        userId,
-        criteria,
-        logisticsSearchResult,
-        delivered ? Math.min(3, logisticsSearchResult.options.length) : 0
-      );
+      if (!delivered) await saveLogisticsSearchResults(userId, criteria, logisticsSearchResult, 0);
       return;
     }
 
@@ -4077,6 +4071,11 @@ async function executeActiveItineraryWorkflow(
   context: ActiveWorkflowExecutionContext,
   plan: OrchestrationResult
 ): Promise<{ handled: boolean; reply?: string }> {
+  // The WhatsApp text handler contains legacy day-selection and edit helpers.
+  // A canonical inbound event may reach them only after CORE/ControlPlane has
+  // committed the operation-bound transition; otherwise a natural-language
+  // command could mutate itinerary state after clarification or rejection.
+  if (context.options.event && !plan.atomicWorkflowCommitted) return { handled: false };
   if (context.searchExecution) {
     return { handled: true, reply: plan.interpretation?.responseText ??
       'I can help plan that trip. Please share the remaining trip details.' };
@@ -4763,6 +4762,7 @@ interface TwilioMessage {
   body: string;
   mediaUrl?: string;
   socialLinks?: SocialProfileLink[];
+  resultId?: string;
 }
 
 type TwilioReply = string | TwilioMessage[];
@@ -4807,12 +4807,43 @@ async function sendResultCardPage(
     return null;
   }
 
-  const delivered = await outbound.sendWhatsAppMessages(to, messages, {
+  const delivered = await sendResultMessagesToWhatsApp(to, messages, {
     from,
     voice: options.voicePreferred,
   });
 
   return delivered ? acknowledgement : null;
+}
+
+async function addWebsiteSelectionTokens(to: string, messages: WhatsAppOutboundMessage[]): Promise<WhatsAppOutboundMessage[]> {
+  return Promise.all(messages.map(async message => {
+    if (!message.resultId) return message;
+    const match = message.body.match(/(^|\n)(Smart view:\s*)(https?:\/\/[^\s]+)/i);
+    if (!match) return message;
+    try {
+      const link = new URL(match[3]);
+      const segments = link.pathname.split('/').filter(Boolean);
+      if (segments.length !== 3 || segments[0] !== 'places' || segments[1] !== 'smart') return message;
+      const resultPlaceId = decodeURIComponent(segments[2]);
+      const token = await controlPlane().issueWebsiteResultActionToken(to, message.resultId, resultPlaceId);
+      if (!token) return message;
+      link.searchParams.set('selection', token);
+      return { ...message, body: message.body.replace(match[3], link.toString()) };
+    } catch {
+      return message;
+    }
+  }));
+}
+
+/** Every result batch, including the first page and webhook-synchronous
+ * responses, gets the same server-bound Smart View action as later pages. */
+async function sendResultMessagesToWhatsApp(
+  to: string,
+  messages: WhatsAppOutboundMessage[],
+  options: { voice?: boolean; from?: string; shouldContinue?: () => boolean | Promise<boolean> }
+): Promise<boolean> {
+  const linkedMessages = await addWebsiteSelectionTokens(to, messages);
+  return getWhatsAppOutboundService().sendWhatsAppMessages(to, linkedMessages, options);
 }
 
 export async function deliverWebhookReplyThroughTwilio(
@@ -4827,10 +4858,11 @@ export async function deliverWebhookReplyThroughTwilio(
   }
 
   try {
+    const linkedReply = typeof reply === 'string' ? reply : await addWebsiteSelectionTokens(to, reply);
     const delivered =
       typeof reply === 'string'
         ? await outbound.sendWhatsAppReply(to, reply, { from })
-        : await outbound.sendWhatsAppMessages(to, reply, { from });
+        : await outbound.sendWhatsAppMessages(to, linkedReply as WhatsAppOutboundMessage[], { from });
 
     if (!delivered) {
       console.warn(`[${correlationId}] WhatsApp REST reply was not delivered; falling back to TwiML`);
@@ -4913,7 +4945,9 @@ function buildHotelResultCard(displayNumber: number, hotel: HotelBrowseResult): 
     typeof hotel.rating === 'number'
       ? `${hotel.rating.toFixed(1)}/5${hotel.reviewCount ? ` (${hotel.reviewCount} reviews)` : ''}`
       : 'Rating not listed';
+  const smartLink = hotel.googlePlaceId ? buildSmartPlaceLink({ id: hotel.googlePlaceId }) : undefined;
   const lines = [
+    smartLink ? `Smart view: ${smartLink}` : undefined,
     `🏨 *${displayNumber}. ${hotel.name}*`,
     hotel.sltdaVerified
       ? `✅ Sri Lanka Tourism registration: Verified${hotel.sltdaLicenceValidUntil ? `; licence valid to ${hotel.sltdaLicenceValidUntil}` : ''}`
@@ -4939,6 +4973,7 @@ function buildHotelResultCard(displayNumber: number, hotel: HotelBrowseResult): 
     body: lines.join('\n'),
     mediaUrl: isPublicHttpsUrl(hotel.thumbnailUrl) ? hotel.thumbnailUrl : undefined,
     socialLinks: hotel.socialLinks,
+    resultId: hotel.id || hotel.googlePlaceId,
   };
 }
 
@@ -4974,6 +5009,7 @@ function buildRestaurantResultCard(
     body: lines.join('\n'),
     mediaUrl: isPublicHttpsUrl(restaurant.thumbnailUrl) ? restaurant.thumbnailUrl : undefined,
     socialLinks: restaurant.socialLinks,
+    resultId: restaurant.id,
   };
 }
 
@@ -5006,6 +5042,7 @@ function buildExcursionResultCard(
     body: lines.join('\n'),
     mediaUrl: isPublicHttpsUrl(experience.thumbnailUrl) ? experience.thumbnailUrl : undefined,
     socialLinks: experience.socialLinks,
+    resultId: experience.id,
   };
 }
 
@@ -5035,6 +5072,7 @@ function buildLogisticsResultCard(
   return {
     body: lines.join('\n'),
     mediaUrl: buildTransportCardImageUrl(option),
+    resultId: option.id,
   };
 }
 

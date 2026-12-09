@@ -29,6 +29,7 @@ describe('Meta Flow and WhatsApp journey continuity', () => {
   let tokens: FormTokenService;
   let control: ConversationControlPlane;
   beforeEach(async () => {
+    vi.restoreAllMocks();
     vi.clearAllMocks();
     saveServiceRequest.mockResolvedValue({ id: 'restaurant-request-1' });
     sessions = initRestaurantSearchSessionService(new RestaurantSearchSessionService(
@@ -47,8 +48,15 @@ describe('Meta Flow and WhatsApp journey continuity', () => {
       },
     });
     control = initConversationControlPlane(new ConversationControlPlane({ stateLoader: loader,
-      checkpoints: new JourneyEventCheckpointService({ saveAccepted: async () => undefined,
+      checkpoints: new JourneyEventCheckpointService({ receive: async (checkpoint) => ({ eventId: checkpoint.eventId, status: 'received', inserted: true, claimId: '00000000-0000-4000-8000-000000000001' }), saveAccepted: async () => undefined,
         findByUserId: async () => null }, new FixtureStateStore() as any) }));
+    vi.spyOn(control, 'interpretCanonicalEvent').mockResolvedValue(undefined);
+    vi.spyOn(control, 'recordRejectedEvent').mockResolvedValue(undefined);
+    vi.spyOn(control, 'commitSearchForm').mockImplementation(async (event, _flow, form, criteria, token) => {
+      const saved = await saveServiceRequest(event.userId, 'restaurant', form, token);
+      await sessions.saveAwaitingPreferences(event.userId, criteria, { restaurantFormResponseId: saved.id });
+      return criteria;
+    });
   });
 
   it('reconciles a bound Meta Flow and resumes the same workflow from WhatsApp', async () => {

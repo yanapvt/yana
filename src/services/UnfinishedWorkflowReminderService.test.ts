@@ -46,13 +46,45 @@ describe('UnfinishedWorkflowReminderService', () => {
 
   it('checks the live workflow and preference again before sending', async () => {
     mocks.env.features.proactiveMessagingEnabled = true;
-    mocks.query.mockResolvedValueOnce({ rows: [{ notification_id: 'n1', phone_number: '+94770000000', flow: 'hotel', notification_type: 'unfinished_workflow', attempt_count: 1 }] })
+    mocks.query.mockResolvedValueOnce({ rows: [{ notification_id: 'n1', phone_number: '+94770000000', flow: 'hotel', sequence: 1, notification_type: 'unfinished_workflow', attempt_count: 1 }] })
       .mockResolvedValueOnce({ rows: [{ enabled: true }] }).mockResolvedValue({ rows: [] });
     mocks.load.mockResolvedValue({ activeSession: { flow: 'hotel', state: 'awaiting_preferences', missingFields: ['location'] }, pausedSessions: [] });
     mocks.configured.mockReturnValue(true);
     mocks.send.mockResolvedValue(true);
     expect(await new UnfinishedWorkflowReminderService().processOne()).toBe('sent');
     expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.query.mock.calls[1][0]).toContain('e.received_at>n.created_at');
+    expect(mocks.send.mock.calls[0][1]).toContain('move toward booking');
+    expect(mocks.query.mock.calls.at(-1)?.[1]?.[3]).toContain('"sequence":2');
+  });
+
+  it('sends a third and final check-in without scheduling another', async () => {
+    mocks.env.features.proactiveMessagingEnabled = true;
+    mocks.query.mockResolvedValueOnce({ rows: [{ notification_id: 'n3', phone_number: '+94770000000',
+      flow: 'hotel', flows: ['hotel'], sequence: 3, notification_type: 'unfinished_workflow', attempt_count: 1 }] })
+      .mockResolvedValueOnce({ rows: [{ enabled: true }] }).mockResolvedValue({ rows: [] });
+    mocks.load.mockResolvedValue({ activeSession: { flow: 'hotel', state: 'awaiting_preferences', missingFields: ['location'] }, pausedSessions: [] });
+    mocks.configured.mockReturnValue(true);
+    mocks.send.mockResolvedValue(true);
+    expect(await new UnfinishedWorkflowReminderService().processOne()).toBe('sent');
+    expect(mocks.send.mock.calls[0][1]).toContain('One last check-in');
+    expect(mocks.send.mock.calls[0][1]).toContain('stop reminders');
+    expect(mocks.query).toHaveBeenCalledTimes(3);
+  });
+
+  it('schedules the last check-in after 72 hours only while the traveller remains inactive', async () => {
+    mocks.env.features.proactiveMessagingEnabled = true;
+    mocks.query.mockResolvedValueOnce({ rows: [{ notification_id: 'n2', phone_number: '+94770000000',
+      flow: 'hotel', flows: ['hotel'], sequence: 2, notification_type: 'unfinished_workflow', attempt_count: 1 }] })
+      .mockResolvedValueOnce({ rows: [{ enabled: true }] }).mockResolvedValue({ rows: [] });
+    mocks.load.mockResolvedValue({ activeSession: { flow: 'hotel', state: 'awaiting_preferences', missingFields: ['location'] }, pausedSessions: [] });
+    mocks.configured.mockReturnValue(true);
+    mocks.send.mockResolvedValue(true);
+    expect(await new UnfinishedWorkflowReminderService().processOne()).toBe('sent');
+    const next = mocks.query.mock.calls.at(-1);
+    expect(next?.[0]).toContain('NOT EXISTS');
+    expect(next?.[1]?.[2]).toBe('72 hours');
+    expect(next?.[1]?.[3]).toContain('"sequence":3');
   });
 
   it('skips a completed workflow', async () => {
@@ -85,6 +117,13 @@ describe('UnfinishedWorkflowReminderService', () => {
     const reply = await new UnfinishedWorkflowReminderService().handlePreferenceMessage('+94770000000', 'stop reminders');
     expect(reply).toContain("won't send");
     expect(mocks.query).toHaveBeenCalledTimes(3);
+  });
+
+  it('recognizes a plain STOP opt-out', async () => {
+    mocks.query.mockResolvedValue({ rowCount: 1, rows: [{ user_id: 'u1' }] });
+    const reply = await new UnfinishedWorkflowReminderService().handlePreferenceMessage('+94770000000', 'STOP');
+    expect(reply).toContain("won't send");
+    expect(mocks.query.mock.calls[0][1][1]).toBe(false);
   });
 
   it('reschedules a pending follow-up when the traveller becomes active again', async () => {

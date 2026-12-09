@@ -185,6 +185,31 @@ describe('HotelSearchFlowService', () => {
     expect(result.reply).toContain('Colombo Discovery Hotel');
   });
 
+  it('does not revive unrelated Google candidates when the requested location is unverified', async () => {
+    const service = new HotelSearchFlowService({
+      browsingService: {
+        isConfigured: vi.fn().mockReturnValue(true),
+        searchHotels: vi.fn().mockResolvedValue({
+          provider: 'google_places', results: [], locationMismatch: true,
+        }),
+      } as any,
+      sltdaRegistryConfigured: true,
+      sltdaRegistryService: {
+        findEligible: vi.fn(), matchGoogleResults: vi.fn(), matchHotels: vi.fn(),
+      } as any,
+      searchSettingsProvider: {
+        getSettings: vi.fn(),
+      },
+    });
+
+    const result = await service.handleBrowseSearch({ location: 'Kalambo' }, { correlationId: 'wrong-place' });
+
+    expect(result.status).toBe('validation_failed');
+    expect(result.reply).toContain('Could you confirm the town or area?');
+    expect(result.reply).toContain("I haven't shown hotels from other locations");
+    expect(result.browseResponse?.results).toEqual([]);
+  });
+
   it('can disable SLTDA filtering while keeping registry enrichment active', async () => {
     const googleHotels = [
       { id: 'google-1', name: 'Registered Hotel', rating: 4.5 },

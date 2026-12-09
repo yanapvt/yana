@@ -46,7 +46,9 @@ describe('MetaWhatsAppOutboundService', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const { MetaWhatsAppOutboundService } = await import('./MetaWhatsAppOutboundService.js');
-    const service = new MetaWhatsAppOutboundService();
+    const issue = vi.fn(async (_userId: string, resultId: string) =>
+      ({ request: `signed-request-${resultId}`, details: `signed-details-${resultId}` }));
+    const service = new MetaWhatsAppOutboundService(issue);
 
     const sent = await service.sendWhatsAppMessages('whatsapp:+94 77 726 9221', [
       {
@@ -63,6 +65,7 @@ describe('MetaWhatsAppOutboundService', () => {
           'More info: reply details 1',
         ].join('\n'),
         mediaUrl: 'https://example.com/hotel-one.jpg',
+        resultId: 'hotel-one',
       },
       {
         body: [
@@ -74,6 +77,7 @@ describe('MetaWhatsAppOutboundService', () => {
           'More info: reply details 2',
         ].join('\n'),
         mediaUrl: 'https://example.com/hotel-two.jpg',
+        resultId: 'hotel-two',
       },
     ]);
 
@@ -100,12 +104,12 @@ describe('MetaWhatsAppOutboundService', () => {
       'https://example.com/hotel-one.jpg'
     );
     expect(payload.interactive.action.cards[0].action.buttons).toEqual([
-      { type: 'quick_reply', quick_reply: { id: 'book 1', title: 'Book Now' } },
-      { type: 'quick_reply', quick_reply: { id: 'details 1', title: 'Details' } },
+      { type: 'quick_reply', quick_reply: { id: 'signed-request-hotel-one', title: 'Choose' } },
+      { type: 'quick_reply', quick_reply: { id: 'signed-details-hotel-one', title: 'Details' } },
     ]);
     expect(payload.interactive.action.cards[1].action.buttons).toEqual([
-      { type: 'quick_reply', quick_reply: { id: 'book 2', title: 'Book Now' } },
-      { type: 'quick_reply', quick_reply: { id: 'details 2', title: 'Details' } },
+      { type: 'quick_reply', quick_reply: { id: 'signed-request-hotel-two', title: 'Choose' } },
+      { type: 'quick_reply', quick_reply: { id: 'signed-details-hotel-two', title: 'Details' } },
     ]);
     expect(payload.interactive.action.cards[0].body.text).toContain('1. Hotel One');
     expect(payload.interactive.action.cards[0].body.text).toContain('⭐ 4.8/5');
@@ -126,7 +130,8 @@ describe('MetaWhatsAppOutboundService', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const { MetaWhatsAppOutboundService } = await import('./MetaWhatsAppOutboundService.js');
-    const service = new MetaWhatsAppOutboundService();
+    const service = new MetaWhatsAppOutboundService(async (_userId, resultId) =>
+      ({ request: `signed-request-${resultId}`, details: `signed-details-${resultId}` }));
     const transportCard = (number: number) => ({
       body: [
         `${number}. Van transfer request`,
@@ -139,6 +144,7 @@ describe('MetaWhatsAppOutboundService', () => {
         `More info: reply details ${number}`,
       ].join('\n'),
       mediaUrl: `https://example.com/transport-${number}.jpg`,
+      resultId: `transport-${number}`,
     });
 
     const sent = await service.sendWhatsAppMessages('whatsapp:+94777269221', [
@@ -153,7 +159,7 @@ describe('MetaWhatsAppOutboundService', () => {
     const firstCard = payload.interactive.action.cards[0];
     expect(firstCard.action.buttons[0]).toEqual({
       type: 'quick_reply',
-      quick_reply: { id: 'book 1', title: 'Request Quote' },
+      quick_reply: { id: 'signed-request-transport-1', title: 'Request Quote' },
     });
     expect(firstCard.body.text).toContain('request option only');
     expect(firstCard.body.text).toContain('💬 Not quoted');
@@ -164,30 +170,189 @@ describe('MetaWhatsAppOutboundService', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => '' });
     vi.stubGlobal('fetch', fetchMock);
     const { MetaWhatsAppOutboundService } = await import('./MetaWhatsAppOutboundService.js');
+    const service = new MetaWhatsAppOutboundService(async (_userId, resultId) =>
+      ({ request: `signed-request-${resultId}`, details: `signed-details-${resultId}` }));
 
-    await new MetaWhatsAppOutboundService().sendWhatsAppMessages('whatsapp:+94777269221', [
+    await service.sendWhatsAppMessages('whatsapp:+94777269221', [
       { body: 'I found these restaurant matches.' },
       {
         body: '🍽️ *1. Social Cafe*\nℹ️ Discovery suggestion only — contact the restaurant directly.\nℹ️ More info: reply *details 1*',
         mediaUrl: 'https://images.example/cafe-one.jpg',
+        resultId: 'cafe-one',
         socialLinks: [{ platform: 'instagram', url: 'https://www.instagram.com/socialcafe/' }],
       },
       {
         body: '🍽️ *2. Other Cafe*\nℹ️ Discovery suggestion only — contact the restaurant directly.\nℹ️ More info: reply *details 2*',
         mediaUrl: 'https://images.example/cafe-two.jpg',
+        resultId: 'cafe-two',
         socialLinks: [{ platform: 'facebook', url: 'https://www.facebook.com/othercafe/' }],
       },
     ]);
 
     const payload = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body));
     expect(payload.interactive.action.cards[0].action.buttons).toEqual([
-      { type: 'quick_reply', quick_reply: { id: 'details 1', title: 'Details' } },
+      { type: 'quick_reply', quick_reply: { id: 'signed-details-cafe-one', title: 'Details' } },
       { type: 'url', url: { link: 'https://www.instagram.com/socialcafe/', title: '📷 Instagram' } },
     ]);
     expect(payload.interactive.action.cards[1].action.buttons[1]).toEqual({
       type: 'url',
       url: { link: 'https://www.facebook.com/othercafe/', title: '🔵 Facebook' },
     });
+  });
+
+  it('falls back to text rather than sending unbound Meta carousel action IDs', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => '' });
+    vi.stubGlobal('fetch', fetchMock);
+    const { MetaWhatsAppOutboundService } = await import('./MetaWhatsAppOutboundService.js');
+    const service = new MetaWhatsAppOutboundService(async () => null);
+    await service.sendWhatsAppMessages('whatsapp:+94777269221', [
+      { body: 'Results' },
+      { body: '1. Place One', mediaUrl: 'https://images.example/one.jpg', resultId: 'one' },
+      { body: '2. Place Two', mediaUrl: 'https://images.example/two.jpg', resultId: 'two' },
+    ]);
+    expect(fetchMock).toHaveBeenCalled();
+    for (const [, init] of fetchMock.mock.calls) {
+      const payload = JSON.parse(String((init as RequestInit).body));
+      expect(payload.type).not.toBe('interactive');
+    }
+  });
+
+  it('sends a single result as native Meta reply buttons with server-bound action IDs', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => '' });
+    vi.stubGlobal('fetch', fetchMock);
+    const { MetaWhatsAppOutboundService } = await import('./MetaWhatsAppOutboundService.js');
+    const issue = vi.fn(async (_userId: string, resultId: string) => ({
+      request: `signed-request-${resultId}`, details: `signed-details-${resultId}`,
+    }));
+    const service = new MetaWhatsAppOutboundService(issue);
+
+    const sent = await service.sendWhatsAppMessages('whatsapp:+94777269221', [{
+      body: [
+        '🍽️ 1. SunsetBlu',
+        '⭐ Rating: 4.6/5 (1238 reviews)',
+        '📍 Location: Lotus Road, Colombo',
+        'Smart view: https://example.com/smart/one',
+        'ℹ️ Discovery suggestion only — YANA cannot check table availability.',
+        'ℹ️ More info: reply details 1',
+      ].join('\n'),
+      resultId: 'sunsetblu',
+    }]);
+
+    expect(sent).toBe(true);
+    expect(issue).toHaveBeenCalledWith('whatsapp:+94777269221', 'sunsetblu');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const payload = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body));
+    expect(payload.type).toBe('interactive');
+    expect(payload.interactive.type).toBe('button');
+    expect(payload.interactive.action.buttons).toEqual([
+      { type: 'reply', reply: { id: 'signed-details-sunsetblu', title: 'Details' } },
+    ]);
+    expect(payload.interactive.body.text).toContain('SunsetBlu');
+    expect(payload.interactive.body.text).not.toContain('Smart view');
+    expect(payload.interactive.body.text).not.toContain('reply details 1');
+  });
+
+  it('adds a bound Smart View URL action to a Meta result card', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => '' });
+    vi.stubGlobal('fetch', fetchMock);
+    const { MetaWhatsAppOutboundService } = await import('./MetaWhatsAppOutboundService.js');
+    const service = new MetaWhatsAppOutboundService(async (_userId, resultId) => ({
+      request: `signed-request-${resultId}`, details: `signed-details-${resultId}`,
+    }));
+
+    await service.sendWhatsAppMessages('whatsapp:+94777269221', [{
+      body: [
+        '🍽️ 1. SunsetBlu',
+        'Smart view: https://forms.example/places/smart/sunsetblu?selection=server-bound-token',
+        'ℹ️ Discovery suggestion only — details are not a reservation.',
+      ].join('\n'),
+      resultId: 'sunsetblu',
+    }]);
+
+    const payload = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body));
+    expect(payload.interactive.action.buttons).toEqual([
+      { type: 'reply', reply: { id: 'signed-details-sunsetblu', title: 'Details' } },
+    ]);
+    expect(payload.interactive.body.text).toContain(
+      'Smart view: https://forms.example/places/smart/sunsetblu?selection=server-bound-token'
+    );
+    expect(payload.interactive.action.buttons.some((button: { type: string }) => button.type === 'url')).toBe(false);
+  });
+
+  it('sends a no-image result batch as individual native buttons after its intro', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => '' });
+    vi.stubGlobal('fetch', fetchMock);
+    const { MetaWhatsAppOutboundService } = await import('./MetaWhatsAppOutboundService.js');
+    const service = new MetaWhatsAppOutboundService(async (_userId, resultId) => ({
+      request: `signed-request-${resultId}`, details: `signed-details-${resultId}`,
+    }));
+
+    expect(await service.sendWhatsAppMessages('whatsapp:+94777269221', [
+      { body: 'I found two options.' },
+      { body: '1. Hotel One\nRating: 4.8/5', resultId: 'hotel-one' },
+      { body: '2. Hotel Two\nRating: 4.6/5', resultId: 'hotel-two' },
+    ])).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const payloads = fetchMock.mock.calls.map(([, init]) =>
+      JSON.parse(String((init as RequestInit).body)));
+    expect(payloads[0].type).toBe('text');
+    expect(payloads.slice(1).map(payload => payload.interactive.type)).toEqual(['button', 'button']);
+    expect(payloads[1].interactive.action.buttons).toEqual([
+      { type: 'reply', reply: { id: 'signed-request-hotel-one', title: 'Choose' } },
+      { type: 'reply', reply: { id: 'signed-details-hotel-one', title: 'Details' } },
+    ]);
+    expect(payloads[2].interactive.action.buttons[0].reply.id).toBe('signed-request-hotel-two');
+  });
+
+  it('uses the text fallback when the current result cannot receive a bound action identity', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => '' });
+    vi.stubGlobal('fetch', fetchMock);
+    const { MetaWhatsAppOutboundService } = await import('./MetaWhatsAppOutboundService.js');
+    const service = new MetaWhatsAppOutboundService(async () => null);
+    await service.sendWhatsAppMessages('whatsapp:+94777269221', [
+      { body: '1. Place One', resultId: 'place-one' },
+    ]);
+    expect(fetchMock).toHaveBeenCalled();
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(JSON.parse(String((init as RequestInit).body)).type).not.toBe('interactive');
+    }
+  });
+
+  it('stops sending the result batch when the conversation becomes stale', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => '' });
+    vi.stubGlobal('fetch', fetchMock);
+    const { MetaWhatsAppOutboundService } = await import('./MetaWhatsAppOutboundService.js');
+    const service = new MetaWhatsAppOutboundService(async (_userId, resultId) => ({
+      request: `signed-request-${resultId}`, details: `signed-details-${resultId}`,
+    }));
+    const shouldContinue = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect(await service.sendWhatsAppMessages('whatsapp:+94777269221', [
+      { body: '1. Place One', resultId: 'place-one' },
+      { body: '2. Place Two', resultId: 'place-two' },
+    ], { shouldContinue })).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('renders pending workflow confirmation as Meta buttons with opaque server-issued identities', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ messages: [{ id: 'wamid.out' }] }),
+      text: async () => '' });
+    vi.stubGlobal('fetch', fetchMock);
+    const { MetaWhatsAppOutboundService } = await import('./MetaWhatsAppOutboundService.js');
+    const accepted = vi.fn();
+    const sent = await new MetaWhatsAppOutboundService().sendWhatsAppReply(
+      'whatsapp:+94777269221', 'I have kept your restaurant request unchanged. Would you like me to switch to a ride request?', {
+        pendingSwitchButtons: { confirm: 'yana2.signed-confirm', decline: 'yana2.signed-decline' },
+        onProviderAccepted: accepted,
+      });
+    expect(sent).toBe(true);
+    const payload = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body));
+    expect(payload.type).toBe('interactive');
+    expect(payload.interactive.type).toBe('button');
+    expect(payload.interactive.action.buttons).toEqual([
+      { type: 'reply', reply: { id: 'yana2.signed-confirm', title: 'Yes, switch' } },
+      { type: 'reply', reply: { id: 'yana2.signed-decline', title: 'Keep current' } },
+    ]);
+    expect(accepted).toHaveBeenCalledWith('wamid.out');
   });
 
   it('sends the published restaurant preference flow with bounded prefill data', async () => {

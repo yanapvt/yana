@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { validateAndMapDecision } from './LLMDecisionInterpreter.js';
+import { registeredSchemas, validateAndMapDecision } from './LLMDecisionInterpreter.js';
 
 describe('LLMDecisionInterpreter validation', () => {
+  it('exposes registered schemas in Explore and during cross-vertical workflow changes', () => {
+    const explore = registeredSchemas();
+    expect(explore).toEqual(['search_hotels', 'search_restaurants', 'search_excursions',
+      'search_transport', 'plan_itinerary', 'general_inquiry']);
+  });
+
   it('passes a structured conversational question without activating a workflow', () => {
     const result = validateAndMapDecision({ intent: 'search_excursions', parameters: {},
       missingFields: [], suggestedAction: 'none', confidence: 0.9,

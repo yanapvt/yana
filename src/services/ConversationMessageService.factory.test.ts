@@ -58,6 +58,36 @@ describe('ConversationMessageService factory isolation', () => {
     expect(secondSent).toEqual(['second']);
   });
 
+  it('binds first-page Smart View links before WhatsApp result delivery', async () => {
+    const sent: string[] = [];
+    const resultActions = {
+      issueWebsiteResultActionToken: vi.fn(async () => 'opaque-server-bound-selection'),
+    };
+    const outboundService = outbound(sent);
+    const processor = new CanonicalMessageProcessor(resultActions as any);
+    const instance = createConversationMessageService({
+      controlPlane: resultActions as any,
+      canonicalProcessor: processor,
+      outboundService,
+    });
+
+    await instance.deliverWebhookReplyThroughTwilio('whatsapp:+15550000001', 'whatsapp:+15550000002', [{
+      body: '🏨 1. Example Stay\nSmart view: https://forms.example/places/smart/place-1',
+      resultId: 'result-1',
+    }], 'result-link');
+
+    expect(resultActions.issueWebsiteResultActionToken).toHaveBeenCalledWith(
+      'whatsapp:+15550000001', 'result-1', 'place-1'
+    );
+    expect(outboundService.sendWhatsAppMessages).toHaveBeenCalledWith(
+      'whatsapp:+15550000001',
+      [expect.objectContaining({ body: expect.stringContaining(
+        'https://forms.example/places/smart/place-1?selection=opaque-server-bound-selection'
+      ) })],
+      { from: 'whatsapp:+15550000002' }
+    );
+  });
+
   it('keeps concurrent and delayed asynchronous delivery in the originating instance context', async () => {
     const firstSent: string[] = [];
     const secondSent: string[] = [];

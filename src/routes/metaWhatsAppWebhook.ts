@@ -92,12 +92,18 @@ async function processMetaInboundAsync(
 ): Promise<void> {
   try {
     const processed = await processNormalizedInboundMessage(inboundMessage, correlationId, true);
+    const controlPlane = getConversationControlPlane();
+    const pendingSwitchButtons = processed.canonicalEvent &&
+      typeof controlPlane.issuePendingSwitchActionIdentities === 'function'
+      ? await controlPlane.issuePendingSwitchActionIdentities(processed.canonicalEvent).catch(() => null)
+      : null;
     const delivered = await getMetaWhatsAppOutboundService().sendWhatsAppReply(
       inboundMessage.from,
       processed.reply,
       { voice: processed.inboundMessage.inputType === 'voice',
+        ...(pendingSwitchButtons ? { pendingSwitchButtons } : {}),
         ...(processed.canonicalEvent ? { onProviderAccepted: async (id?: string) => {
-          await getConversationControlPlane().recordOutboundQuestion(processed.canonicalEvent!,
+          await controlPlane.recordOutboundQuestion(processed.canonicalEvent!,
             'provider_accepted', id);
         } } : {}) }
     );

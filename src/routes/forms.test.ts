@@ -1,6 +1,6 @@
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { FormTokenService, initFormTokenService } from '../services/formTokenService.js';
 import { ProfileService, initProfileService } from '../services/profileService.js';
@@ -13,7 +13,7 @@ import {
 import { InMemoryProfileRepository } from '../storage/profileRepository.js';
 import { InMemoryServiceRequestRepository } from '../storage/serviceRequestRepository.js';
 import { env } from '../config/environment.js';
-import { getConversationControlPlane } from '../orchestration/ConversationControlPlane.js';
+import { ConversationControlPlane, getConversationControlPlane, initConversationControlPlane } from '../orchestration/ConversationControlPlane.js';
 import { getCanonicalMessageProcessor } from '../services/CanonicalMessageProcessor.js';
 import { ActiveConversationStateLoader } from '../orchestration/ActiveConversationStateLoader.js';
 import { Orchestrator } from '../orchestration/Orchestrator.js';
@@ -21,17 +21,34 @@ import { MemoryUpdater } from '../orchestration/MemoryUpdater.js';
 import { createInboundConversationEvent } from '../orchestration/CanonicalConversationEvent.js';
 import { normalizeInboundMessage } from '../utils/messageNormalizer.js';
 vi.mock('../services/JourneyEventCheckpointService.js', () => ({ JourneyEventCheckpointService: class {
-  async accept() { return; }
+  async receive(event: any) { return { eventId: event.eventId, status: 'received', inserted: true, claimId: '00000000-0000-4000-8000-000000000001' }; }
+  async accept() { return true; }
+  async markOutcome() { return; }
   async recover() { return null; }
 } }));
 vi.mock('../services/WorkflowLockService.js', () => ({ withWorkflowLock: async (_user: string, operation: () => Promise<unknown>) => operation() }));
 import { FixtureSessionRepository, FixtureStateStore } from '../tests/fixtures/sessionStorage.js';
-import { ItinerarySessionService, initItinerarySessionService } from '../services/itinerarySessionService.js';
+import { getItinerarySessionService, ItinerarySessionService, initItinerarySessionService } from '../services/itinerarySessionService.js';
 import { HotelSearchSessionService, getHotelSearchSessionService, initHotelSearchSessionService } from '../services/hotelSearchSessionService.js';
 import { RestaurantSearchSessionService, initRestaurantSearchSessionService } from '../services/restaurantSearchSessionService.js';
 import { ExcursionSearchSessionService, getExcursionSearchSessionService, initExcursionSearchSessionService } from '../services/excursionSearchSessionService.js';
 import { LogisticsSearchSessionService, getLogisticsSearchSessionService, initLogisticsSearchSessionService } from '../services/logisticsSearchSessionService.js';
 import { ItineraryWorkspaceService, initItineraryWorkspaceService } from '../services/ItineraryWorkspaceService.js';
+import { ItineraryEditService } from '../services/ItineraryEditService.js';
+import { getProfileGate } from '../services/profileGate.js';
+
+function authorizeFixtureEditor(): void {
+  vi.spyOn(getProfileGate(), 'check').mockResolvedValue({ complete: true } as never);
+  vi.spyOn(getConversationControlPlane(), 'interpret').mockImplementation(async input => {
+    const event = input.event!;
+    return { context: { userId: event.userId, activeSession: { id: event.workflowId, revision: event.stateVersion, flow: 'hotel' } },
+      analysis: { command: 'none' },
+      interpretation: { role: 'change_existing_criteria', intent: 'hotel_search', entities: {}, confidence: .99,
+        structuredOperation: { action: 'update_draft', workflow: 'hotel', workflowId: event.workflowId,
+          expectedRevision: event.expectedStateVersion, fields: event.payload.fields } },
+      decision: { action: 'continue_flow', targetFlow: 'hotel' } } as never;
+  });
+}
 
 describe('external form routes', () => {
   let server: Server;
@@ -54,6 +71,8 @@ describe('external form routes', () => {
     );
   });
 
+  afterEach(() => vi.restoreAllMocks());
+
   beforeEach(() => {
     const store = new FixtureStateStore() as any;
     const itinerary = initItinerarySessionService(new ItinerarySessionService(store, new FixtureSessionRepository()));
@@ -67,6 +86,61 @@ describe('external form routes', () => {
     profileService = initProfileService(
       new ProfileService(new InMemoryProfileRepository(), new InMemoryServiceRequestRepository())
     );
+    // Keep route tests hermetic: structured form authorization is still
+    // validated by CORE, but the semantic proposal comes from a local fixture
+    // instead of the provider configured in a developer's .env file.
+    initConversationControlPlane(new ConversationControlPlane({ interpretingOrchestrator: new Orchestrator({
+      llmInterpreter: { interpret: async (_prompt, context) => {
+        const uiEvent = context.metadata.uiEvent as Record<string, unknown>;
+        const formType = String(uiEvent.formType ?? '');
+        const intent = formType === 'profile' ? 'profile_update'
+          : formType === 'itinerary' ? 'itinerary_plan'
+          : formType.startsWith('hotel') ? 'hotel_search'
+          : formType.startsWith('restaurant') ? 'restaurant_search'
+          : formType.startsWith('excursion') ? 'excursion_search'
+          : 'logistics_request';
+        return { role: 'new_intent', intent, entities: {}, confidence: .99,
+          suggestedAction: 'none', responseText: 'Received.',
+          structuredOperation: { action: 'submit_form', formType,
+            workflowId: uiEvent.workflowId, expectedRevision: uiEvent.expectedRevision,
+            payloadDigest: uiEvent.payloadDigest } };
+      } },
+    }) }));
+    vi.spyOn(getConversationControlPlane(), 'commitProfileForm').mockImplementation(async (event, form, revision) => {
+      await profileService.saveProfile(event.userId, form, revision);
+    });
+    vi.spyOn(getConversationControlPlane(), 'commitItineraryEdit').mockImplementation(async event => {
+      const changed = await new ItineraryEditService().apply(event.userId, event.payload.command);
+      return { revision: changed.revision ?? 0 };
+    });
+    vi.spyOn(getConversationControlPlane(), 'commitItineraryForm').mockImplementation(async (event, form, criteria, key) => {
+      const saved = await profileService.saveServiceRequest(event.userId, 'itinerary', form, key);
+      const { itinerary, workspace } = await (await import('../services/ItineraryWorkspaceService.js')).getItineraryWorkspaceService()
+        .generateFromSubmittedForm(event.userId, criteria, saved.id);
+      return { itinerary, shareToken: workspace.shareToken, criteria };
+    });
+    // Route tests use in-memory stores. Transactional form persistence is
+    // exercised separately against disposable PostgreSQL.
+    vi.spyOn(getConversationControlPlane(), 'commitHotelForm').mockImplementation(async (event, form, criteria, key) => {
+      const outcome = await getHotelSearchSessionService().saveAwaitingPreferences(event.userId, criteria);
+      if (outcome.status !== 'durable') throw new Error('Fixture workflow write failed');
+      await profileService.saveServiceRequest(event.userId, 'hotel', form, key);
+      return criteria;
+    });
+    vi.spyOn(getConversationControlPlane(), 'commitSearchForm').mockImplementation(async (event, flow, form, criteria, key) => {
+      const service = flow === 'hotel' ? getHotelSearchSessionService() : flow === 'restaurant'
+        ? (await import('../services/restaurantSearchSessionService.js')).getRestaurantSearchSessionService()
+        : flow === 'excursion' ? getExcursionSearchSessionService() : getLogisticsSearchSessionService();
+      const outcome = await service.saveAwaitingPreferences(event.userId, criteria);
+      if (outcome.status !== 'durable') throw new Error('Fixture workflow write failed');
+      await profileService.saveServiceRequest(event.userId, flow, form, key);
+      return criteria;
+    });
+    vi.spyOn(getConversationControlPlane(), 'commitBookingForm').mockImplementation(async (event, flow, form, key) => {
+      if (flow === 'excursion') await getExcursionSearchSessionService().submitBookingForm(event.userId, form as never);
+      else await getLogisticsSearchSessionService().submitBookingForm(event.userId, form as never);
+      await profileService.saveServiceRequest(event.userId, `${flow}_booking`, form, key);
+    });
     process.env.TWILIO_WHATSAPP_NUMBER = '+14155238886';
     sendWhatsAppTextMock = vi.fn().mockResolvedValue(true);
     initTwilioOutboundService({
@@ -282,6 +356,14 @@ describe('external form routes', () => {
   it('continues a WhatsApp search in the UI, then reflects a natural-language change back in the editor', async () => {
     const userId = 'whatsapp:+94770000031';
     const sessions = getHotelSearchSessionService();
+    authorizeFixtureEditor();
+    // This route test uses an in-memory fixture; PostgreSQL transaction
+    // behaviour belongs in the disposable integration suite.
+    const commit = vi.spyOn(getConversationControlPlane(), 'applyWebsiteDraftPatch')
+      .mockImplementation(async (event, flow) => {
+        expect(flow).toBe('hotel');
+        await sessions.applyCriteriaPatch(event.userId, event.expectedStateVersion!, event.payload.fields as Record<string, unknown>);
+      });
     const originalCriteria = { location: 'Galle', checkinDate: '2026-12-01', checkoutDate: '2026-12-08', guests: 2, rooms: 1 };
     await sessions.saveAwaitingPreferences(userId, originalCriteria);
     const original = (await sessions.getAuthoritative(userId))!;
@@ -313,7 +395,8 @@ describe('external form routes', () => {
         userId: 'whatsapp:+19999999999', workflowId: 'client-workflow' }),
     });
     const saved = await changed.json() as any;
-    expect(changed.status).toBe(200);
+    expect(changed.status, JSON.stringify(saved)).toBe(200);
+    expect(commit).toHaveBeenCalledOnce();
     expect(saved.view).toMatchObject({ workflowId: original.id, expectedRevision: original.revision! + 1,
       values: { location: 'Unawatuna', checkinDate: '2026-12-01', checkoutDate: '2026-12-08', guests: 2 } });
     expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ channel: 'website_ui', eventType: 'ui_action',
@@ -365,6 +448,12 @@ describe('external form routes', () => {
   it('keeps one workflow when the UI changes guests and WhatsApp changes location', async () => {
     const userId = 'whatsapp:+94770000032';
     const sessions = getHotelSearchSessionService();
+    authorizeFixtureEditor();
+    const commit = vi.spyOn(getConversationControlPlane(), 'applyWebsiteDraftPatch')
+      .mockImplementation(async (event, flow) => {
+        expect(flow).toBe('hotel');
+        await sessions.applyCriteriaPatch(event.userId, event.expectedStateVersion!, event.payload.fields as Record<string, unknown>);
+      });
     const originalCriteria = { location: 'Galle', checkinDate: '2026-12-01',
       checkoutDate: '2026-12-08', guests: 2, rooms: 1 };
     await sessions.saveAwaitingPreferences(userId, originalCriteria);
@@ -378,7 +467,8 @@ describe('external form routes', () => {
       body: JSON.stringify({ action: 'update_draft', _csrf: editor.csrf,
         expectedRevision: editor.expectedRevision, fields: { guests: 3 } }),
     });
-    expect(ui.status).toBe(200);
+    expect(ui.status, JSON.stringify(await ui.clone().json())).toBe(200);
+    expect(commit).toHaveBeenCalledOnce();
     expect((await sessions.getAuthoritative(userId))?.criteria).toMatchObject({ ...originalCriteria, guests: 3 });
 
     const inbound = normalizeInboundMessage({ MessageSid: 'SM-location-after-ui', From: userId,
@@ -504,15 +594,22 @@ describe('external form routes', () => {
   it('submits an itinerary form and immediately sends the generated trip plan', async () => {
     const userId = 'whatsapp:+94770000006';
     const token = tokenService.createToken(userId, 'itinerary');
-    const csrf = extractCsrf(await (await fetch(`${origin}/forms/itinerary/${token}`)).text());
+    const formHtml = await (await fetch(`${origin}/forms/itinerary/${token}`)).text();
+    const csrf = extractCsrf(formHtml);
+    expect(formHtml).toContain('name="arrivalAirport"');
+    expect(formHtml).toContain('name="departureAirport"');
+    expect(formHtml).toContain('name="childAges"');
     const body = new URLSearchParams({
       _csrf: csrf,
+      arrivalAirport: 'Mattala Airport',
       arrivalDate: '2026-07-10',
       arrivalTime: '09:00',
+      departureAirport: 'Bandaranaike Airport',
       departureDate: '2026-07-14',
       departureTime: '21:00',
       adults: '2',
-      children: '0',
+      children: '2',
+      childAges: '4, 8',
       budget: 'Comfort',
       accommodationStyle: 'Boutique',
       travelStyle: 'Mixed',
@@ -524,16 +621,49 @@ describe('external form routes', () => {
     body.append('interests', 'Wildlife');
     body.append('interests', 'Tea Country');
 
+    // Website form submissions are independently authorized, structured
+    // events. Keep this route test deterministic and avoid calling the
+    // externally configured semantic provider for a non-conversational form.
+    vi.spyOn(getCanonicalMessageProcessor(), 'process').mockImplementation(async (event, handle) =>
+      handle(event) as Promise<any>);
+
     const response = await fetch(`${origin}/forms/itinerary/${token}`, {
       method: 'POST',
       body,
     });
     const html = await response.text();
     const requests = await profileService.getServiceRequests(userId, 'itinerary');
+    const savedItinerary = await getItinerarySessionService().getAuthoritative(userId);
 
     expect(response.status).toBe(200);
     expect(html).toContain('https://wa.me/14155238886');
     expect(requests).toHaveLength(1);
+    expect(savedItinerary?.criteria).toMatchObject({
+      arrivalAirport: 'Mattala Airport', departureAirport: 'Bandaranaike Airport', childAges: '4, 8',
+      preferredTransport: 'Private Driver', walkingPreference: 'Moderate',
+      interests: ['Historical Sites', 'Wildlife', 'Tea Country'],
+    });
+    expect(savedItinerary?.itinerary?.mapSummary).toContain('Mattala Airport');
+    expect(savedItinerary?.itinerary?.days[0].location).toBe('Hambantota');
+    expect(savedItinerary?.itinerary?.days.at(-1)?.location).toBe('Negombo');
+    expect(savedItinerary?.itinerary?.days.at(-1)?.morning).toContain('Check out from');
+    expect(savedItinerary?.itinerary?.days.at(-1)?.hotel).toContain('No overnight stay');
+    expect(savedItinerary?.itinerary?.orchestration.hotels[0]).toMatchObject({
+      checkinDate: '2026-07-10', checkoutDate: '2026-07-11',
+    });
+    expect(savedItinerary?.itinerary?.orchestration.hotels.at(-1)).toMatchObject({
+      checkinDate: '2026-07-13', checkoutDate: '2026-07-14',
+    });
+    expect(savedItinerary?.itinerary?.orchestration.logistics.at(-1)).toMatchObject({
+      pickupLocation: savedItinerary?.itinerary?.days.at(-2)?.location,
+      destination: 'Bandaranaike Airport', journeyType: 'Departure Airport Transfer',
+    });
+    expect(savedItinerary?.itinerary?.orchestration.restaurants.some((item) =>
+      item.diningDate === '2026-07-14'
+    )).toBe(false);
+    expect(savedItinerary?.itinerary?.overview).toContain('Transfer times have not been verified');
+    expect(savedItinerary?.itinerary?.days.some((day) => /aged 4, 8/.test(day.afternoon))).toBe(true);
+    expect(savedItinerary?.itinerary?.days.some((day) => /Keep walking light|moderate walking pace/.test(day.afternoon))).toBe(true);
     expect(sendWhatsAppTextMock).toHaveBeenCalledWith(
       userId,
       expect.stringContaining('I will start planning your route now')
@@ -545,6 +675,14 @@ describe('external form routes', () => {
     expect(sendWhatsAppTextMock).toHaveBeenCalledWith(
       userId,
       expect.stringContaining('Route:')
+    );
+    expect(sendWhatsAppTextMock).toHaveBeenCalledWith(
+      userId,
+      expect.stringContaining('I will plan from Mattala Airport and finish near Bandaranaike Airport')
+    );
+    expect(sendWhatsAppTextMock).toHaveBeenCalledWith(
+      userId,
+      expect.stringContaining('Transfer times have not been verified')
     );
     expect(sendWhatsAppTextMock).toHaveBeenCalledWith(
       userId,
@@ -601,6 +739,20 @@ describe('external form routes', () => {
     expect((await sessions.getAuthoritative(userId))?.itinerary?.days[1].afternoon).toBe('a quiet beach visit');
   });
 
+  it('rejects itinerary child-age data that does not match the child count', async () => {
+    const userId = 'whatsapp:+94770000007';
+    const token = tokenService.createToken(userId, 'itinerary');
+    const csrf = extractCsrf(await (await fetch(`${origin}/forms/itinerary/${token}`)).text());
+    const response = await fetch(`${origin}/forms/itinerary/${token}`, { method: 'POST', body: new URLSearchParams({
+      _csrf: csrf, arrivalDate: '2026-12-10', arrivalTime: '09:00', departureDate: '2026-12-14',
+      departureTime: '18:00', adults: '2', children: '2', childAges: '8', budget: 'Comfort', travelStyle: 'Family',
+    }) });
+    const html = await response.text();
+    expect(response.status).toBe(400);
+    expect(html).toContain('Enter one age for each child');
+    expect(await profileService.getServiceRequests(userId, 'itinerary')).toHaveLength(0);
+  });
+
   it('does not show success or notify after a durable workflow write fails, and retries without duplicating the saved request', async () => {
     const user = 'whatsapp:+94770000009';
     const token = tokenService.createToken(user, 'hotel');
@@ -612,7 +764,7 @@ describe('external form routes', () => {
     expect(failed.status).toBe(503);
     expect(await failed.text()).not.toContain('private durable failure');
     expect(sendWhatsAppTextMock).not.toHaveBeenCalled();
-    expect(await profileService.getServiceRequests(user, 'hotel')).toHaveLength(1);
+    expect(await profileService.getServiceRequests(user, 'hotel')).toHaveLength(0);
     hotelRepository.upsert = save;
     const retryCsrf = extractCsrf(await (await fetch(`${origin}/forms/hotel/${token}`)).text());
     const succeeded = await fetch(`${origin}/forms/hotel/${token}`, { method: 'POST', body: new URLSearchParams({ ...form, _csrf: retryCsrf }) });

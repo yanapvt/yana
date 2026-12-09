@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { InboundMessage } from '../types/index.js';
 import { modelContext } from './ContextBuilder.js';
 import { Orchestrator, type LLMInterpretation, type OrchestrationSessionSnapshot } from './Orchestrator.js';
+import { validatedWorkflowPatch } from './MemoryUpdater.js';
 
 function inbound(text: string): InboundMessage {
   return {
@@ -50,6 +51,27 @@ describe('unified primary conversational reasoning', () => {
     expect(plan.decision).toMatchObject({ action: 'answer_general_question', targetFlow: 'none' });
     expect(plan.decision.sessionPatch).toBeUndefined();
     expect(plan.ui?.mode).toBe('chat_reply');
+  });
+
+  it('persists a location answer for a new active draft when the awaited field is authoritative but the pending-question record is absent', async () => {
+    const active: OrchestrationSessionSnapshot = {
+      id: 'hotel-honeymoon-draft', revision: 1, lifecycleStatus: 'active', flow: 'hotel',
+      state: 'awaiting_preferences', activeSchema: 'search_hotels', awaitedField: 'location',
+      collectedFields: { specialOccasion: 'honeymoon', additionalPreferences: 'romantic' },
+      requiredFields: ['location', 'checkinDate', 'checkoutDate', 'guests'],
+      missingFields: ['location', 'checkinDate', 'checkoutDate', 'guests'],
+    };
+    const interpret = vi.fn().mockResolvedValue(modelReply({
+      role: 'change_existing_criteria', intent: 'hotel_search', entities: { location: 'Mirissa' },
+      confidence: 0.96, taskTransition: 'continue', suggestedAction: 'ask_missing',
+      responseText: 'Mirissa noted. What dates are you planning, and how many guests will be staying?',
+    }));
+    const plan = await new Orchestrator({ llmInterpreter: { interpret } }).plan(baseInput('Mirissa', active));
+    expect(plan.decision).toMatchObject({ action: 'continue_flow', targetFlow: 'hotel' });
+    expect(plan.decision.sessionPatch?.collectedFields).toMatchObject({
+      location: 'Mirissa', specialOccasion: 'honeymoon', additionalPreferences: 'romantic',
+    });
+    expect(validatedWorkflowPatch(plan.context, plan.memoryUpdate)).toMatchObject({ location: 'Mirissa' });
   });
 
   it.each([

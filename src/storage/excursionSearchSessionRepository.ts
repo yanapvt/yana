@@ -1,13 +1,14 @@
 import { assertExpectedRevision, PersistenceError } from './Persistence.js';
 import { pool } from '../db/connection.js';
+import type { PoolClient } from 'pg';
 import { appendWorkflowTransition } from './WorkflowTransitionAudit.js';
 import type { ExcursionSearchSession } from '../services/excursionSearchSessionService.js';
 
 const EXCURSION_SESSIONS_KEY = 'yanaExcursionSearchSessions';
 
 export interface ExcursionSearchSessionRepository {
-  upsert(session: ExcursionSearchSession, expectedRevision?: number): Promise<void>;
-  findLatestActiveByUserId(userId: string): Promise<ExcursionSearchSession | null>;
+  upsert(session: ExcursionSearchSession, expectedRevision?: number, transaction?: PoolClient): Promise<void>;
+  findLatestActiveByUserId(userId: string, transaction?: PoolClient): Promise<ExcursionSearchSession | null>;
   clearActiveByUserId(userId: string): Promise<void>;
 }
 
@@ -16,12 +17,12 @@ interface PreferencesRow {
 }
 
 export class PostgresExcursionSearchSessionRepository implements ExcursionSearchSessionRepository {
-  async upsert(session: ExcursionSearchSession, expectedRevision?: number): Promise<void> {
+  async upsert(session: ExcursionSearchSession, expectedRevision?: number, transaction?: PoolClient): Promise<void> {
     const phoneNumber = normalizePhoneNumber(session.whatsappUserId);
-    const client = await pool.connect();
+    const client = transaction ?? await pool.connect();
 
     try {
-      await client.query('BEGIN');
+      if (!transaction) await client.query('BEGIN');
       const userResult = await client.query<{ user_id: string }>(
         `SELECT user_id FROM users WHERE phone_number = $1`,
         [phoneNumber]
@@ -72,18 +73,18 @@ export class PostgresExcursionSearchSessionRepository implements ExcursionSearch
         ]
       );
       await appendWorkflowTransition(client, 'excursion', session);
-      await client.query('COMMIT');
+      if (!transaction) await client.query('COMMIT');
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!transaction) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!transaction) client.release();
     }
   }
 
-  async findLatestActiveByUserId(userId: string): Promise<ExcursionSearchSession | null> {
+  async findLatestActiveByUserId(userId: string, transaction?: PoolClient): Promise<ExcursionSearchSession | null> {
     const phoneNumber = normalizePhoneNumber(userId);
-    const result = await pool.query<PreferencesRow>(
+    const result = await (transaction ?? pool).query<PreferencesRow>(
       `SELECT user_preferences.notification_preferences
        FROM users
        JOIN user_preferences ON user_preferences.user_id = users.user_id
@@ -94,6 +95,7 @@ export class PostgresExcursionSearchSessionRepository implements ExcursionSearch
       .filter((session) => session.whatsappUserId === userId && session.state !== 'reset')
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
 
+    if (sessions.length > 1) throw new PersistenceError('conflict');
     return sessions[0] ?? null;
   }
 

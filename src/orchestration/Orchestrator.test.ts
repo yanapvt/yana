@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { InboundMessage } from '../types/index.js';
 import { Orchestrator, type LLMInterpreter } from './Orchestrator.js';
+import { DecisionEngine } from './DecisionEngine.js';
 
 function inbound(text: string): InboundMessage {
   return {
@@ -15,6 +16,15 @@ function inbound(text: string): InboundMessage {
 }
 
 describe('Orchestrator', () => {
+  it('handles the explicit Reset control command without depending on model availability', async () => {
+    const interpreter: LLMInterpreter = { interpret: vi.fn().mockRejectedValue(new Error('model unavailable')) };
+    const result = await new Orchestrator({ llmInterpreter: interpreter }).plan({
+      inboundMessage: inbound('Reset'), text: 'Reset', profileComplete: true,
+    });
+    expect(result.analysis).toMatchObject({ role: 'command', command: 'reset' });
+    expect(interpreter.interpret).not.toHaveBeenCalled();
+  });
+
   it('validates a conversational activities question without activating a transactional workflow', async () => {
     const result = await new Orchestrator({ llmInterpreter: { interpret: async () => ({
       role: 'new_intent', intent: 'excursion_search', entities: {}, confidence: 0.9,
@@ -23,6 +33,34 @@ describe('Orchestrator', () => {
     }) } }).plan({ inboundMessage: inbound('Activities'), text: 'Activities', profileComplete: true });
     expect(result.decision).toMatchObject({ action: 'answer_general_question', targetFlow: 'excursion' });
     expect(result.interpretation?.followUpQuestion).toMatchObject({ expectedAnswerType: 'location' });
+  });
+
+  it('turns an uncertain hotel interpretation into a specific clarification without creating a workflow', async () => {
+    const result = await new Orchestrator({ llmInterpreter: { interpret: async () => ({
+      role: 'new_intent', intent: 'hotel_search', entities: { location: 'Colombo' }, confidence: 0,
+      suggestedAction: 'none', responseText: 'Could you clarify what you would like to do?',
+    }) } }).plan({ inboundMessage: inbound('Can you help me find a hotel in Colombo?'),
+      text: 'Can you help me find a hotel in Colombo?', profileComplete: true });
+
+    expect(result.decision).toMatchObject({ action: 'ask_clarifying_question', targetFlow: 'none' });
+    expect(result.decision.sessionPatch).toBeUndefined();
+    expect(result.interpretation?.responseText).toContain('What check-in date and how many guests');
+    expect(result.interpretation?.responseText).toContain('I haven’t started a search yet');
+  });
+
+  it('retains an explicit Explore follow-up so a short destination answer has pending context', async () => {
+    const question = 'Which part of Sri Lanka would you like to explore for your honeymoon?';
+    const result = await new Orchestrator({ llmInterpreter: { interpret: async () => ({
+      role: 'question_or_faq', intent: 'general_inquiry', entities: {}, confidence: 0.99,
+      suggestedAction: 'ask_missing', responseText: question,
+      followUpQuestion: { text: question, expectedAnswerType: 'location' },
+    }) } }).plan({ inboundMessage: inbound('Where can I celebrate my honeymoon?'),
+      text: 'Where can I celebrate my honeymoon?', profileComplete: true });
+
+    expect(result.decision.action).toBe('answer_general_question');
+    expect(result.interpretation?.followUpQuestion).toEqual({
+      text: question, expectedAnswerType: 'location',
+    });
   });
 
   it('keeps the activities question when Colombo is a short answer before a workflow exists', async () => {
@@ -116,6 +154,174 @@ describe('Orchestrator', () => {
     expect(result.decision.sessionPatch).toBeUndefined();
   });
 
+  it('answers an architectural-interest follow-up in Explore without switching an active restaurant workflow', async () => {
+    const activeSession = { id: 'restaurant-17', revision: 8, flow: 'restaurant' as const,
+      state: 'showing_results', activeSchema: 'search_restaurants', collectedFields: { location: 'Colombo' },
+      requiredFields: ['location'], missingFields: [] };
+    const result = await new Orchestrator({ llmInterpreter: { interpret: async () => ({
+      role: 'new_intent', intent: 'excursion_search', entities: {}, confidence: .97,
+      taskTransition: 'switch', responseText: 'She may enjoy Colombo’s architecture and design heritage.',
+      followUpQuestion: { text: 'Would you like ideas for architecture-related places?', expectedAnswerType: 'preference' },
+      proposedAction: { name: 'none', arguments: {} },
+    }) } }).plan({ inboundMessage: inbound("She's an architect. Is there something she would like?"),
+      text: "She's an architect. Is there something she would like?", profileComplete: true, activeSession,
+      conversationHistory: [{ role: 'user', content: 'What romantic things could I do in Colombo with my wife?' },
+        { role: 'assistant', content: 'You could explore the city’s architecture and waterfront.' }] });
+    expect(result.decision).toMatchObject({ action: 'answer_general_question', targetFlow: 'restaurant' });
+    expect(result.decision.sessionPatch).toBeUndefined();
+    expect(result.context.activeSession).toEqual(activeSession);
+  });
+
+  it('routes an explicit day-itinerary request to CORE instead of treating it as informational', async () => {
+    const activeSession = { id: 'restaurant-18', revision: 3, flow: 'restaurant' as const,
+      state: 'showing_results', activeSchema: 'search_restaurants', collectedFields: { location: 'Colombo' },
+      requiredFields: ['location'], missingFields: [] };
+    const result = await new Orchestrator({ llmInterpreter: { interpret: async () => ({
+      role: 'new_intent', intent: 'itinerary_plan', entities: {}, confidence: .97,
+      taskTransition: 'switch', responseText: 'I can help plan a day itinerary. What date should I plan for?',
+      followUpQuestion: { text: 'What date should I plan for?', expectedAnswerType: 'date' },
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'itinerary_plan',
+        source: { workflow: 'restaurant', id: activeSession.id, expectedRevision: activeSession.revision,
+          expectedLifecycleStatus: 'active' },
+        target: { workflow: 'itinerary', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: {} },
+    }) } }).plan({ inboundMessage: inbound('Can we plan a day itinerary?'),
+      text: 'Can we plan a day itinerary?', profileComplete: true, activeSession });
+    expect(result.decision.action).toBe('switch_flow');
+    expect(result.decision.targetFlow).toBe('itinerary');
+    expect(new DecisionEngine().decideWorkflowLifecycle(result).outcome).toBe('authorized');
+  });
+
+  it('creates an itinerary draft for a clear planning request without authorizing a provider search', async () => {
+    const result = await new Orchestrator({ llmInterpreter: { interpret: async () => ({
+      role: 'new_intent', intent: 'itinerary_plan', entities: {}, confidence: .97,
+      taskTransition: 'continue', responseText: 'I can help plan your itinerary. What dates are you considering?',
+      followUpQuestion: { text: 'What dates are you considering?', expectedAnswerType: 'date' },
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'itinerary_plan',
+        source: null, target: { workflow: 'itinerary', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: {} },
+    }) } }).plan({ inboundMessage: inbound('I want to plan an itinerary.'),
+      text: 'I want to plan an itinerary.', profileComplete: true });
+    expect(result.decision).toMatchObject({ action: 'continue_flow', targetFlow: 'itinerary' });
+    expect(result.interpretation?.followUpQuestion?.text).toBe('What dates are you considering?');
+    expect(result.decision.action).not.toBe('execute_search');
+    expect(new DecisionEngine().decideWorkflowLifecycle(result).outcome).toBe('authorized');
+  });
+
+  it('grounds a named restaurant transport destination to one displayed place and address', async () => {
+    const activeSession = { id: 'restaurant-results', revision: 5, flow: 'restaurant' as const,
+      lifecycleStatus: 'active' as const, state: 'showing_results', activeSchema: 'search_restaurants',
+      collectedFields: { location: 'Colombo' }, requiredFields: ['location'], missingFields: [],
+      verifiedResults: { source: 'google_places', retrievedAt: '2026-12-02T00:00:00.000Z', items: [
+        { resultId: 'place-wildish', placeId: 'place-wildish', position: 1,
+          name: 'Wildish Restaurant', address: 'Lotus Road, Colombo 00100' },
+      ] } };
+    const result = await new Orchestrator({ llmInterpreter: { interpret: async (_prompt, context) => {
+      expect(context.activeSession?.verifiedResults?.items[0]).toMatchObject({
+        name: 'Wildish Restaurant', address: 'Lotus Road, Colombo 00100', placeId: 'place-wildish',
+      });
+      return { role: 'new_intent', intent: 'logistics_request', entities: { destination: 'Wildish' },
+        confidence: .98, taskTransition: 'switch', responseText: 'I’ll use Wildish Restaurant as the ride destination. Where should the driver pick you up?',
+        followUpQuestion: { text: 'Where should the driver pick you up?', expectedAnswerType: 'location' },
+        proposedAction: { name: 'none', arguments: {} },
+        structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'logistics_request',
+          source: { workflow: 'restaurant', id: activeSession.id, expectedRevision: 5, expectedLifecycleStatus: 'active' },
+          target: { workflow: 'logistics', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+          criteria: { destination: 'Lotus Road, Colombo 00100', destinationName: 'Wildish Restaurant',
+            destinationAddress: 'Lotus Road, Colombo 00100', destinationPlaceId: 'place-wildish' } } };
+    } } }).plan({ inboundMessage: inbound('I want to book a cab to go to Wildish restaurant.'),
+      text: 'I want to book a cab to go to Wildish restaurant.', profileComplete: true, activeSession });
+    expect(result.decision).toMatchObject({ action: 'switch_flow', targetFlow: 'logistics',
+      entities: { destination: 'Lotus Road, Colombo 00100', destinationName: 'Wildish Restaurant',
+        destinationAddress: 'Lotus Road, Colombo 00100', destinationPlaceId: 'place-wildish' } });
+    expect(new DecisionEngine().decideWorkflowLifecycle(result).outcome).toBe('authorized');
+  });
+
+  it('clarifies rather than inventing a restaurant destination without a unique displayed result', () => {
+    const current = { ...({} as any), ...{
+      userId: 'whatsapp:+15550000000', profileComplete: true,
+      message: { messageId: 'm', from: 'whatsapp:+15550000000', inputType: 'text',
+        text: 'I want a cab to Wildish restaurant.' }, metadata: {},
+      activeSession: { id: 'restaurant-results-ambiguous', revision: 5, flow: 'restaurant',
+        lifecycleStatus: 'active', state: 'showing_results', activeSchema: 'search_restaurants',
+        collectedFields: { location: 'Colombo' }, requiredFields: ['location'], missingFields: [],
+        verifiedResults: { source: 'google_places', retrievedAt: '2026-12-02T00:00:00.000Z', items: [] } },
+    } };
+    const decision = new DecisionEngine().decide({ context: current,
+      analysis: { role: 'new_intent', intent: 'logistics_request', targetFlow: 'logistics', entities: {},
+        confidence: .98, rawText: current.message.text, shouldUseLLM: true },
+      interpretation: { role: 'new_intent', intent: 'logistics_request', entities: { destination: 'Wildish' },
+        confidence: .98, taskTransition: 'switch', responseText: 'I can help arrange a ride.',
+        proposedAction: { name: 'none', arguments: {} } } });
+    expect(decision).toMatchObject({ action: 'ask_clarifying_question', targetFlow: 'logistics', entities: {},
+      reason: 'Clarify the restaurant destination before creating a transport request.' });
+  });
+
+  it.each(['ok', 'yes', 'sure', 'go ahead'])('resolves %s against the pending transport switch and retains CORE authorization', async (answer) => {
+    const activeSession = { id: 'restaurant-switch-source', revision: 4, flow: 'restaurant' as const,
+      lifecycleStatus: 'active' as const, state: 'showing_results', activeSchema: 'search_restaurants',
+      collectedFields: { location: 'Colombo' }, requiredFields: ['location'], missingFields: [] };
+    const question = 'Would you like to switch from your restaurant request to transport?';
+    const history = [{ role: 'user' as const, content: 'I need to book a cab' },
+      { role: 'assistant' as const, content: question }];
+    const result = await new Orchestrator({ llmInterpreter: { interpret: async (_prompt, context) => {
+      expect(context.pendingQuestion).toMatchObject({ text: question, expectedAnswerType: 'service' });
+      const target = { workflow: 'logistics' as const, id: null, expectedRevision: null,
+        expectedLifecycleStatus: 'absent' as const };
+      return { role: 'new_intent', intent: 'logistics_request', entities: {}, confidence: .99,
+        taskTransition: 'switch', responseText: 'I’ll keep your restaurant request and start the ride request.',
+        proposedAction: { name: 'none', arguments: {} },
+        structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'logistics_request',
+          source: { workflow: 'restaurant', id: activeSession.id, expectedRevision: 4,
+            expectedLifecycleStatus: 'active' }, target, criteria: {} } };
+    } } }).plan({ inboundMessage: inbound(answer), text: answer, profileComplete: true, activeSession,
+      conversationTopic: 'restaurant', continuation: { topic: 'restaurant',
+        pendingQuestion: { text: question, expectedAnswerType: 'service', proposedTransition: {
+          action: 'workflow_transition', operation: 'switch', intent: 'logistics_request',
+          source: { workflow: 'restaurant', id: activeSession.id, expectedRevision: 4,
+            expectedLifecycleStatus: 'active' },
+          target: { workflow: 'logistics', id: null, expectedRevision: null,
+            expectedLifecycleStatus: 'absent' }, criteria: {},
+        } },
+        revision: 9, generation: 0, eventId: 'switch-question-event' },
+      conversationHistory: history });
+    expect(result.decision).toMatchObject({ action: 'switch_flow', targetFlow: 'logistics' });
+    const authorization = new DecisionEngine().decideWorkflowLifecycle(result);
+    expect(authorization.outcome).toBe('authorized');
+  });
+
+  it('does not let an affirmative confirmation silently change the persisted switch target', async () => {
+    const activeSession = { id: 'restaurant-switch-source', revision: 4, flow: 'restaurant' as const,
+      lifecycleStatus: 'active' as const, state: 'showing_results', activeSchema: 'search_restaurants',
+      collectedFields: { location: 'Colombo' }, requiredFields: ['location'], missingFields: [] };
+    const pendingQuestion = { text: 'Would you like to switch from your restaurant request to transport?',
+      expectedAnswerType: 'service', proposedTransition: {
+        action: 'workflow_transition' as const, operation: 'switch' as const, intent: 'logistics_request',
+        source: { workflow: 'restaurant' as const, id: activeSession.id, expectedRevision: 4,
+          expectedLifecycleStatus: 'active' as const },
+        target: { workflow: 'logistics' as const, id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' as const }, criteria: {},
+      } };
+    const result = await new Orchestrator({ llmInterpreter: { interpret: async () => ({
+      role: 'new_intent', intent: 'hotel_search', entities: {}, confidence: .99,
+      taskTransition: 'switch', proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'hotel_search',
+        source: { workflow: 'restaurant', id: activeSession.id, expectedRevision: 4,
+          expectedLifecycleStatus: 'active' },
+        target: { workflow: 'hotel', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: {} },
+    }) } }).plan({ inboundMessage: inbound('ok'), text: 'ok', profileComplete: true, activeSession,
+      continuation: { topic: 'restaurant', pendingQuestion, revision: 10, generation: 0,
+        eventId: 'switch-question-event' },
+      conversationHistory: [{ role: 'user', content: 'I need a cab.' },
+        { role: 'assistant', content: pendingQuestion.text }] });
+
+    expect(result.decision.action).not.toBe('switch_flow');
+    expect(new DecisionEngine().decideWorkflowLifecycle(result).outcome).not.toBe('authorized');
+  });
+
   it('rejects a model switch proposal for an informational hotel question', async () => {
     const result = await new Orchestrator({ llmInterpreter: { interpret: async () => ({
       role: 'new_intent', intent: 'hotel_search', entities: {}, confidence: 0.95,
@@ -127,7 +333,10 @@ describe('Orchestrator', () => {
       activeSession: { flow: 'excursion', state: 'awaiting_preferences',
         collectedFields: { destination: 'Kandy' }, requiredFields: ['destination'], missingFields: [] },
     });
-    expect(result.decision).toMatchObject({ action: 'ask_clarifying_question', targetFlow: 'excursion' });
+    // An informational hotel question should be answered in the active
+    // excursion context; it must not be misrouted into a hotel workflow or
+    // force the traveller through a service-switch confirmation.
+    expect(result.decision).toMatchObject({ action: 'answer_general_question', targetFlow: 'excursion' });
     expect(result.decision.sessionPatch).toBeUndefined();
   });
 

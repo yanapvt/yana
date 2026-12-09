@@ -8,6 +8,7 @@ import { processCanonicalInboundMessage } from '../services/ConversationMessageS
 import { createWebsiteConversationEvent } from '../orchestration/CanonicalConversationEvent.js';
 import { WORKFLOW_DEFINITIONS, validateCriteria, missingFields, requiredFieldsForAction, canonicalField } from '../orchestration/WorkflowDefinitions.js';
 import { PersistenceError } from '../storage/Persistence.js';
+import { LLMServiceError } from '../services/LLMService.js';
 import { withWorkflowLock } from '../services/WorkflowLockService.js';
 import { assignCorrelationId } from '../middleware/correlationId.js';
 import { getPhoneLocale, normalizeWhatsAppPhone } from '../utils/phoneLocale.js';
@@ -275,13 +276,15 @@ const formDefinitions: Record<FormType, FormRouteDefinition> = {
     successMessage: 'Your trip planning details have been received. Continue in WhatsApp.',
     schema: itineraryRequestFormSchema,
     fields: [
+      { name: 'arrivalAirport', label: 'Arrival Airport / Port', type: 'text', placeholder: 'e.g. Colombo (CMB); defaults to BIA' },
       { name: 'arrivalDate', label: 'Arrival Date', type: 'date', required: true },
       { name: 'arrivalTime', label: 'Arrival Time', type: 'time', required: true },
+      { name: 'departureAirport', label: 'Departure Airport / Port', type: 'text', placeholder: 'e.g. Colombo (CMB); defaults to BIA' },
       { name: 'departureDate', label: 'Departure Date', type: 'date', required: true },
       { name: 'departureTime', label: 'Departure Time', type: 'time', required: true },
       { name: 'adults', label: 'Adults', type: 'number', required: true, min: '1', max: '30' },
       { name: 'children', label: 'Children', type: 'number', required: true, min: '0', max: '20' },
-      { name: 'childAges', label: 'Child Ages', type: 'text', placeholder: 'Optional' },
+      { name: 'childAges', label: 'Child Ages', type: 'text', placeholder: 'Optional; e.g. 4, 8', helperText: 'Used to keep activities and travel days suitable for the children.' },
       {
         name: 'budget',
         label: 'Budget',
@@ -608,8 +611,9 @@ for (const type of Object.keys(formDefinitions) as FormType[]) {
         if (res.headersSent) return next(error);
         const conflict = error instanceof PersistenceError && error.status === 'conflict' ||
           error instanceof Error && error.message === 'Stale UI revision';
-        res.status(conflict ? 409 : error instanceof z.ZodError ? 400 : 503)
-          .json({ error: conflict ? 'This search changed. Reload it before editing.'
+        const clarification = error instanceof LLMServiceError && error.code === 'STRUCTURED_ACTION_CLARIFICATION';
+        res.status(conflict || clarification ? 409 : error instanceof z.ZodError ? 400 : 503)
+          .json({ error: clarification ? error.message : conflict ? 'This search changed. Reload it before editing.'
             : error instanceof z.ZodError ? 'Check the search details and try again.' : 'The draft was not saved.' });
       });
     });
@@ -669,7 +673,7 @@ async function updateSearchDraft(req: Request, res: Response, flow: SearchEditor
   await withWorkflowLock(owner.userId, async () => {
     const bound = tokens.resolveToken(req.params.token, flow);
     const current = await currentWorkflow(owner.userId, flow);
-    if (!bound || !current?.id || bound.workflowId !== current.id ||
+    if (!bound?.requestId || !current?.id || bound.workflowId !== current.id ||
         bound.workflowRevision !== (current.revision ?? 0) ||
         Number(req.body?.expectedRevision) !== (current.revision ?? 0)) {
       res.status(409).json({ error: 'This search changed. Reload it before editing.' }); return;
@@ -692,19 +696,15 @@ async function updateSearchDraft(req: Request, res: Response, flow: SearchEditor
     validateCriteria(flow, { ...Object.fromEntries(Object.entries(current.criteria).filter(([key]) => canonicalField(flow, key))), ...patch });
     const view = searchEditorView(flow, current, req.headers['x-correlation-id'] as string, patch);
     await getCanonicalMessageProcessor().process(createWebsiteConversationEvent({
-      sourceEventId: createHash('sha256').update(JSON.stringify({ token: req.params.token, csrf: req.body._csrf,
-        workflowId: current.id, revision: current.revision ?? 0, patch })).digest('hex'),
+      sourceEventId: createHash('sha256').update(JSON.stringify({ requestId: bound.requestId,
+        workflowId: current.id, revision: current.revision ?? 0 })).digest('hex'),
       correlationId: req.headers['x-correlation-id'] as string,
       userId: owner.userId, channel: 'website_ui', eventType: 'ui_action',
       workflowId: current.id, expectedStateVersion: current.revision ?? 0,
       payload: { action: 'update_draft', fields: patch, schemaId: view.schemaId },
     }), async (event) => {
     if (event.workflowId !== current.id || event.expectedStateVersion !== (current.revision ?? 0)) throw new PersistenceError('conflict');
-    const service = flow === 'hotel' ? getHotelSearchSessionService()
-      : flow === 'restaurant' ? getRestaurantSearchSessionService()
-      : flow === 'excursion' ? getExcursionSearchSessionService() : getLogisticsSearchSessionService();
-    const outcome = await service.applyCriteriaPatch(owner.userId, current.revision ?? 0, patch);
-    if (outcome.status !== 'durable') throw new PersistenceError();
+    await getConversationControlPlane().applyWebsiteDraftPatch(event, flow);
     const updated = await currentWorkflow(owner.userId, flow);
     if (!updated || updated.id !== current.id) throw new PersistenceError('conflict');
     const nextToken = tokens.createToken(owner.userId, flow);
@@ -855,8 +855,8 @@ async function submitFormCore(req: Request, res: Response, type: FormType): Prom
   let completionMessages: string[];
   if (type === 'profile') {
     const profileForm = parsed.data as BasicProfileForm;
-    await profileService.saveProfile(
-      tokenRecord.userId,
+    await getConversationControlPlane().commitProfileForm(
+      event,
       profileForm as z.infer<typeof basicProfileFormSchema>,
       tokenRecord.workflowRevision
     );
@@ -870,6 +870,31 @@ async function submitFormCore(req: Request, res: Response, type: FormType): Prom
       const current = await getLogisticsSearchSessionService().get(tokenRecord.userId);
       if (!current?.selectedOption || current.stage !== 'booking_form' || current.lifecycleStatus === 'paused') throw new PersistenceError('conflict');
     }
+    if (type === 'hotel') {
+      const criteria = await getConversationControlPlane().commitHotelForm(event,
+        parsed.data as HotelRequestForm,
+        { ...mapHotelRequestFormToCriteria(parsed.data as HotelRequestForm) }, token) as HotelSearchCriteria;
+      completionMessages = [buildHotelCompletionMessage(criteria)];
+    } else if (type === 'restaurant' || type === 'excursion' || type === 'logistics') {
+      const submitted = type === 'restaurant' ? mapRestaurantRequestFormToCriteria(parsed.data as RestaurantRequestForm)
+        : type === 'excursion' ? mapExcursionRequestFormToCriteria(parsed.data as ExcursionRequestForm)
+        : mapLogisticsRequestFormToCriteria(parsed.data as LogisticsRequestForm);
+      const criteria = await getConversationControlPlane().commitSearchForm(event, type,
+        parsed.data as ServiceRequestForm, { ...submitted }, token);
+      completionMessages = [type === 'restaurant' ? buildRestaurantCompletionMessage(criteria)
+        : type === 'excursion' ? buildExcursionCompletionMessage(criteria)
+        : buildLogisticsCompletionMessage(criteria)];
+    } else if (type === 'excursion_booking' || type === 'logistics_booking') {
+      await getConversationControlPlane().commitBookingForm(event,
+        type === 'excursion_booking' ? 'excursion' : 'logistics', parsed.data as ServiceRequestForm, token);
+      completionMessages = [type === 'excursion_booking' ? buildExcursionBookingCompletionMessage()
+        : buildLogisticsBookingCompletionMessage()];
+    } else if (type === 'itinerary') {
+      const result = await getConversationControlPlane().commitItineraryForm(event,
+        parsed.data as ItineraryRequestForm, { ...mapItineraryRequestFormToCriteria(parsed.data as ItineraryRequestForm) }, token);
+      completionMessages = [buildItineraryCompletionMessage(result.criteria),
+        buildItineraryReply(result.itinerary, buildItineraryWorkspaceLink(result.shareToken))];
+    } else {
     const serviceRequest = await profileService.saveServiceRequest(
       tokenRecord.userId,
       type,
@@ -877,104 +902,7 @@ async function submitFormCore(req: Request, res: Response, type: FormType): Prom
       token
     );
 
-    if (type === 'hotel') {
-      const criteria = await reconcileFormCriteria(
-        tokenRecord.userId,
-        'hotel',
-        mapHotelRequestFormToCriteria(parsed.data as HotelRequestForm),
-        tokenRecord.workflowId,
-        tokenRecord.workflowRevision,
-        event
-      ) as HotelSearchCriteria;
-      await getConversationControlPlane().pauseCompetingWorkflows(tokenRecord.userId, 'hotel');
-      await getHotelSearchSessionService().saveAwaitingPreferences(
-        tokenRecord.userId,
-        criteria,
-        {
-          hotelFormResponseId: serviceRequest.id,
-        }
-      );
-      completionMessages = [buildHotelCompletionMessage(criteria)];
-    } else if (type === 'restaurant') {
-      const criteria = await reconcileFormCriteria(
-        tokenRecord.userId,
-        'restaurant',
-        mapRestaurantRequestFormToCriteria(parsed.data as RestaurantRequestForm),
-        tokenRecord.workflowId,
-        tokenRecord.workflowRevision,
-        event
-      );
-      await getConversationControlPlane().pauseCompetingWorkflows(tokenRecord.userId, 'restaurant');
-      await getRestaurantSearchSessionService().saveAwaitingPreferences(
-        tokenRecord.userId,
-        criteria,
-        {
-          restaurantFormResponseId: serviceRequest.id,
-        }
-      );
-      completionMessages = [buildRestaurantCompletionMessage(criteria)];
-    } else if (type === 'itinerary') {
-      const criteria = await reconcileFormCriteria(
-        tokenRecord.userId,
-        'itinerary',
-        mapItineraryRequestFormToCriteria(parsed.data as ItineraryRequestForm),
-        tokenRecord.workflowId,
-        tokenRecord.workflowRevision,
-        event
-      );
-      await getConversationControlPlane().pauseCompetingWorkflows(tokenRecord.userId, 'itinerary');
-      const { itinerary, workspace } = await getItineraryWorkspaceService()
-        .generateFromSubmittedForm(tokenRecord.userId, criteria, serviceRequest.id);
-      completionMessages = [
-        buildItineraryCompletionMessage(criteria),
-        buildItineraryReply(itinerary, buildItineraryWorkspaceLink(workspace.shareToken)),
-      ];
-    } else if (type === 'excursion') {
-      const criteria = await reconcileFormCriteria(
-        tokenRecord.userId,
-        'excursion',
-        mapExcursionRequestFormToCriteria(parsed.data as ExcursionRequestForm),
-        tokenRecord.workflowId,
-        tokenRecord.workflowRevision,
-        event
-      );
-      await getConversationControlPlane().pauseCompetingWorkflows(tokenRecord.userId, 'excursion');
-      await getExcursionSearchSessionService().saveAwaitingPreferences(
-        tokenRecord.userId,
-        criteria,
-        {
-          excursionFormResponseId: serviceRequest.id,
-        }
-      );
-      completionMessages = [buildExcursionCompletionMessage(criteria)];
-    } else if (type === 'excursion_booking') {
-      await getExcursionSearchSessionService().submitBookingForm(
-        tokenRecord.userId, parsed.data as ExcursionBookingForm);
-      completionMessages = [buildExcursionBookingCompletionMessage()];
-    } else if (type === 'logistics') {
-      const criteria = await reconcileFormCriteria(
-        tokenRecord.userId,
-        'logistics',
-        mapLogisticsRequestFormToCriteria(parsed.data as LogisticsRequestForm),
-        tokenRecord.workflowId,
-        tokenRecord.workflowRevision,
-        event
-      );
-      await getConversationControlPlane().pauseCompetingWorkflows(tokenRecord.userId, 'logistics');
-      await getLogisticsSearchSessionService().saveAwaitingPreferences(
-        tokenRecord.userId,
-        criteria,
-        {
-          logisticsFormResponseId: serviceRequest.id,
-        }
-      );
-      completionMessages = [buildLogisticsCompletionMessage(criteria)];
-    } else if (type === 'logistics_booking') {
-      await getLogisticsSearchSessionService().submitBookingForm(
-        tokenRecord.userId, parsed.data as LogisticsBookingForm);
-      completionMessages = [buildLogisticsBookingCompletionMessage()];
-    } else {
-      completionMessages = [buildServiceCompletionMessage(type)];
+    completionMessages = [buildServiceCompletionMessage(type)];
     }
   }
 
@@ -1181,7 +1109,7 @@ function buildItineraryCompletionMessage(
     `Budget: ${criteria.budget ?? 'No preference'}`,
     `Preferred Transport: ${criteria.preferredTransport ?? 'No preference'}`,
     '',
-    'I will map this as a round trip from BIA and bring you back close to the airport before departure.',
+    `I will plan from ${criteria.arrivalAirport ?? 'BIA'} and finish near ${criteria.departureAirport ?? 'BIA'} for your departure.`,
     '',
     'I will start planning your route now and send the itinerary here.',
   ].join('\n');
@@ -1192,6 +1120,7 @@ function buildItineraryReply(itinerary: GeneratedItinerary, workspaceLink?: stri
     'Wonderful, I have prepared your itinerary.',
     '',
     `Route: ${formatCompactRoute(itinerary.mapSummary)}`,
+    itinerary.overview,
     `Length: ${itinerary.days.length} days`,
     `Budget: ${itinerary.budgetEstimate}`,
     '',

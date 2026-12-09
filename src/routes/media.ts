@@ -1,9 +1,20 @@
 import { Router, type Request, type Response } from 'express';
 import { deflateSync } from 'node:zlib';
+import { createHash, randomUUID } from 'node:crypto';
 import { getTextToSpeechService } from '../services/TextToSpeechService.js';
 import { getMetaWhatsAppMediaService } from '../services/MetaWhatsAppMediaService.js';
+import { getFormTokenService } from '../services/formTokenService.js';
+import { createWebsiteConversationEvent } from '../orchestration/CanonicalConversationEvent.js';
+import { processCanonicalInboundMessage } from '../services/ConversationMessageService.js';
+import type { InboundMessage } from '../types/core.js';
 
+export function createMediaRouter(dependencies: {
+  tokens?: ReturnType<typeof getFormTokenService>;
+  processCanonical?: typeof processCanonicalInboundMessage;
+} = {}) {
 const router = Router();
+const tokens = () => dependencies.tokens ?? getFormTokenService();
+const processCanonical = dependencies.processCanonical ?? processCanonicalInboundMessage;
 
 router.get('/places/smart/:placeId', async (req: Request, res: Response) => {
   const placeId = req.params.placeId;
@@ -18,15 +29,84 @@ router.get('/places/smart/:placeId', async (req: Request, res: Response) => {
     const weather = place.location
       ? await fetchWeatherSummary(place.location.latitude, place.location.longitude)
       : null;
+    const selectionToken = typeof req.query.selection === 'string' ? req.query.selection : '';
+    const selection = selectionToken ? await tokens().resolveWebsiteResultActionToken(selectionToken) : null;
+    const selectionForm = selection && selection.resultAction === 'ask_about_result' &&
+        selection.resultPlaceId === placeId && selection.workflowId && selection.workflowRevision !== undefined
+      ? { token: selectionToken, csrf: await tokens().createWebsiteResultActionCsrf(selectionToken) }
+      : undefined;
 
     res.set({
-      'Cache-Control': 'private, max-age=300',
+      'Cache-Control': 'private, no-store',
       'Content-Type': 'text/html; charset=utf-8',
+      'Referrer-Policy': 'no-referrer',
     });
-    res.send(renderSmartPlacePage(place, weather));
+    res.send(renderSmartPlacePage(place, weather, selectionForm,
+      req.query.sent === '1' ? 'Your question was sent to YANA. Check your conversation for the reply.' : undefined));
   } catch (error) {
     console.error('[SmartPlace] Failed to render smart place page:', error);
     res.status(502).send('Unable to load place details');
+  }
+});
+
+router.post('/places/smart/:placeId/ask', async (req: Request, res: Response) => {
+  const placeId = req.params.placeId;
+  const token = typeof req.body?.selectionToken === 'string' ? req.body.selectionToken : '';
+  const csrf = typeof req.body?._csrf === 'string' ? req.body._csrf : '';
+  let binding;
+  try {
+    binding = await tokens().resolveWebsiteResultActionToken(token);
+  } catch {
+    res.status(503).type('html').send('YANA could not validate this action right now. Please try again shortly.');
+    return;
+  }
+  if (!placeId || placeId.length > 256 || isInternalHotelInventoryId(placeId) || !binding ||
+      binding.resultAction !== 'ask_about_result' || binding.resultPlaceId !== placeId ||
+      !binding.workflowId || binding.workflowRevision === undefined ||
+      binding.conversationId !== `conversation:${createHash('sha256').update(binding.userId).digest('hex')}`) {
+    res.status(410).type('html').send('This result action has expired. Open the latest result from YANA.');
+    return;
+  }
+  let csrfValid = false;
+  try {
+    csrfValid = await tokens().verifyAndConsumeWebsiteResultActionCsrf(token, csrf);
+  } catch {
+    res.status(503).type('html').send('YANA could not validate this action right now. Please try again shortly.');
+    return;
+  }
+  if (!csrfValid) {
+    res.status(403).type('html').send('Reload the place page and try again.');
+    return;
+  }
+
+  const sourceEventId = createHash('sha256').update(`website-result-question\0${token}`).digest('hex');
+  const correlationId = typeof req.headers['x-correlation-id'] === 'string'
+    ? req.headers['x-correlation-id'] : randomUUID();
+  const text = 'Tell me more about the place I selected.';
+  const inboundMessage: InboundMessage = {
+    messageId: sourceEventId, from: binding.userId, to: 'website:place', timestamp: new Date(),
+    type: 'text', inputType: 'text', content: { type: 'text', body: text },
+    metadata: { provider: 'website' },
+  };
+  const event = createWebsiteConversationEvent({
+    sourceEventId, correlationId, userId: binding.userId, channel: 'website_ui', eventType: 'text',
+    workflowId: binding.workflowId, expectedStateVersion: binding.workflowRevision,
+    payload: { content: inboundMessage.content, action: 'ask_about_result',
+      resultId: binding.resultId, resultPlaceId: binding.resultPlaceId },
+  });
+  try {
+    const processed = await processCanonical(inboundMessage, event);
+    if (!processed.canonicalEvent) {
+      res.status(503).type('html').send('YANA could not save that request yet. Reload this page and try again.');
+      return;
+    }
+    res.redirect(303, `/places/smart/${encodeURIComponent(placeId)}?sent=1`);
+  } catch (error) {
+    const stale = error && typeof error === 'object' && 'code' in error &&
+      (error as { code?: unknown }).code === 'STALE_WORKFLOW';
+    res.status(stale ? 409 : 503).type('html').send(stale
+      ? 'These results have changed. Open the latest result from YANA and try again.'
+      : 'YANA could not process that request yet. Reopen this link and try again.');
   }
 });
 
@@ -129,7 +209,10 @@ router.get('/media/tts/:hash.:extension(mp3|ogg)', async (req: Request, res: Res
   }
 });
 
-export default router;
+return router;
+}
+
+export default createMediaRouter();
 
 function isInternalHotelInventoryId(value: string): boolean {
   return /^yana_hotel_[^:]+:yana_room_/i.test(value);
@@ -276,7 +359,8 @@ async function fetchWeatherSummary(
   }
 }
 
-function renderSmartPlacePage(place: SmartPlaceDetails, weather: SmartWeatherSummary | null): string {
+function renderSmartPlacePage(place: SmartPlaceDetails, weather: SmartWeatherSummary | null,
+  selectionForm?: { token: string; csrf: string | null }, notice?: string): string {
   const mapUrl = place.mapsUrl ?? buildGoogleMapsSearchUrl(place);
   const trafficUrl = buildTrafficUrl(place);
   const photoStyle = place.photoUrl
@@ -289,6 +373,9 @@ function renderSmartPlacePage(place: SmartPlaceDetails, weather: SmartWeatherSum
     typeof place.rating === 'number'
       ? `${place.rating.toFixed(1)} / 5${place.reviewCount ? ` (${place.reviewCount})` : ''}`
       : 'Not listed';
+  const selectionAction = selectionForm?.csrf
+    ? `<form method="post" action="/places/smart/${encodeURIComponent(place.id)}/ask"><input type="hidden" name="selectionToken" value="${escapeAttr(selectionForm.token)}"><input type="hidden" name="_csrf" value="${escapeAttr(selectionForm.csrf)}"><button class="btn" type="submit">Ask YANA about this place</button></form>`
+    : '';
 
   return `<!doctype html>
 <html lang="en">
@@ -353,12 +440,14 @@ function renderSmartPlacePage(place: SmartPlaceDetails, weather: SmartWeatherSum
       </div>
       <div class="content">
         <div class="section">
+          ${notice ? `<p role="status">${escapeHtml(notice)}</p>` : ''}
           <p class="summary">${escapeHtml(place.summary ?? 'Yana selected this place because it matches the request, location signal, and available review data.')}</p>
           <div class="actions">
             <a class="btn" href="${escapeAttr(mapUrl)}" target="_blank" rel="noopener">Open map</a>
             <a class="btn secondary" href="${escapeAttr(trafficUrl)}" target="_blank" rel="noopener">Check traffic</a>
             ${place.websiteUrl ? `<a class="btn light" href="${escapeAttr(place.websiteUrl)}" target="_blank" rel="noopener">Website</a>` : ''}
             ${place.phone ? `<a class="btn light" href="tel:${escapeAttr(place.phone)}">Call</a>` : ''}
+            ${selectionAction}
           </div>
         </div>
         <div class="section">

@@ -94,7 +94,9 @@ export class ContextBuilder {
       memoryStatus: input.memoryStatus,
       conversationHistory: history.map((turn) => ({ ...turn, content: turn.content.slice(0, 1000) })),
       conversationTopic: input.continuation !== undefined
-        ? input.continuation?.topic ?? active?.flow : active?.flow,
+        ? input.continuation?.topic ?? active?.flow ?? 'explore' : active?.flow ?? 'explore',
+      destinationContext: input.continuation?.destinationContext ?? null,
+      conversationRevision: input.continuation === null ? 0 : input.continuation?.revision,
       pendingQuestion,
       pendingClarification: pendingQuestion && !pendingQuestion.expectedAnswerType ? pendingQuestion.text : undefined,
       historyStatus: input.historyStatus,
@@ -153,6 +155,8 @@ export function modelContext(context: OrchestrationContext): ContextPackage {
     historyStatus: context.historyStatus,
     conversationHistory: context.conversationHistory?.slice(-12),
     conversationTopic: context.conversationTopic,
+    destinationContext: context.destinationContext ? { current: context.destinationContext.current,
+      comparisons: context.destinationContext.comparisons } : null,
     pendingQuestion: context.pendingQuestion,
     pendingClarification: context.pendingClarification,
     userProfile: profile ? Object.fromEntries(
@@ -179,6 +183,16 @@ export function modelContext(context: OrchestrationContext): ContextPackage {
       awaitedField: session.awaitedField,
       pendingDecisions: session.pendingDecisions,
     } : undefined,
+    // Lifecycle proposals must be bound to the exact paused workflow identity
+    // and revision. Project only bounded workflow state; results and itinerary
+    // contents remain in CORE and are not sent for unrelated paused tasks.
+    pausedTasks: (context.pausedSessions ?? []).filter((task) => task.id && task.revision !== undefined)
+      .map((task) => ({ id: task.id!, currentIntent: task.flow, activeSchema: task.activeSchema,
+        revision: task.revision, updatedAt: task.updatedAt,
+        lifecycleStatus: task.lifecycleStatus ?? 'paused', state: task.state,
+        collectedFields: validateCriteria(task.flow, task.collectedFields, false),
+        requiredFields: [...task.requiredFields], missingFields: [...task.missingFields],
+        pendingDecisions: task.pendingDecisions })),
     uiWorkspace: context.uiWorkspace?.workflowId && [session?.id, ...(context.pausedSessions ?? []).map((task) => task.id)]
       .includes(context.uiWorkspace.workflowId)
       ? { ...context.uiWorkspace } : undefined,

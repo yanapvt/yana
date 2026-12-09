@@ -1,12 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageRepository } from './MessageRepository.js';
 import { ContextBuilder } from '../../orchestration/ContextBuilder.js';
-const fixture = vi.hoisted(() => ({ rows: [] as any[], statements: [] as string[], fail: false }));
+const fixture = vi.hoisted(() => ({ rows: [] as any[], statements: [] as string[], fail: false, noUser: false }));
 vi.mock('../connection.js', () => {
   const query = vi.fn(async (sql: string, values: any[] = []) => {
     fixture.statements.push(sql);
     if (fixture.fail && sql.includes('INSERT INTO messages')) throw new Error('private fixture DB detail');
-    if (sql.includes('SELECT user_id FROM users')) return { rows: [{ user_id: 'fixture-user' }] };
+    if (sql.includes('SELECT user_id FROM users')) return { rows: fixture.noUser ? [] : [{ user_id: 'fixture-user' }] };
+    if (sql.includes('INSERT INTO users')) {
+      fixture.noUser = false;
+      return { rows: [{ user_id: 'new-fixture-user', phone_number: values[0], phone_hash: values[1], created_at: new Date(), updated_at: new Date() }] };
+    }
     if (sql.includes('SELECT message_id FROM messages')) return { rows: fixture.rows.filter((row) => row.correlation === values[1] && row.role === values[2]) };
     if (sql.includes('SELECT session_id FROM sessions')) return { rows: [{ session_id: 'fixture-session' }] };
     if (sql.includes('INSERT INTO messages')) fixture.rows.push({ correlation: values[2], role: values[5], content: JSON.parse(values[6]), metadata: JSON.parse(values[7]) });
@@ -19,7 +23,7 @@ vi.mock('../connection.js', () => {
   });
   return { pool: { query, connect: async () => ({ query, release: vi.fn() }) } };
 });
-beforeEach(() => { fixture.rows.length = 0; fixture.statements.length = 0; fixture.fail = false; });
+beforeEach(() => { fixture.rows.length = 0; fixture.statements.length = 0; fixture.fail = false; fixture.noUser = false; });
 
 describe('durable conversation repository continuity', () => {
   it('persists both roles once, uses the traveller lock, and reloads bounded history on a new builder', async () => {
@@ -46,6 +50,21 @@ describe('durable conversation repository continuity', () => {
       .rejects.toThrow('Conversation persistence unavailable');
     expect(fixture.rows).toHaveLength(0);
     expect(fixture.statements).toContain('ROLLBACK');
+  });
+  it('creates only a minimal durable identity when a new WhatsApp traveller starts Explore', async () => {
+    fixture.noUser = true;
+    const result = await new MessageRepository().appendConversationTurn({
+      traveller: 'whatsapp:+94770000002', peer: '+15550000000', requestId: 'first-explore-turn',
+      role: 'user', text: 'Where can I celebrate my honeymoon?',
+    });
+
+    expect(result).toBe('durable');
+    expect(fixture.statements.some((sql) => sql.includes('INSERT INTO users'))).toBe(true);
+    expect(fixture.statements.some((sql) => sql.includes('INSERT INTO user_profiles'))).toBe(true);
+    expect(fixture.statements.some((sql) => sql.includes('INSERT INTO user_preferences'))).toBe(true);
+    expect(fixture.statements.some((sql) => sql.includes('INSERT INTO user_language_settings'))).toBe(true);
+    expect(fixture.statements).toContain('COMMIT');
+    expect(fixture.rows).toHaveLength(1);
   });
   it('starts model history after a reset while retaining the durable audit turns', async () => {
     const repository = new MessageRepository();

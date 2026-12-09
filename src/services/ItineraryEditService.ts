@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { getItinerarySessionService, type ItinerarySessionService, type ItinerarySession } from './itinerarySessionService.js';
 import { PersistenceError } from '../storage/Persistence.js';
+import type { PoolClient } from 'pg';
 
 export const itineraryEditSchema = z.object({
   version: z.literal('1.0'), tripId: z.string().min(1).max(100),
@@ -25,15 +26,15 @@ export function resolveItineraryEdit(text: string, session: ItinerarySession): I
 
 export class ItineraryEditService {
   constructor(private readonly sessions: ItinerarySessionService = getItinerarySessionService()) {}
-  async apply(userId: string, input: unknown): Promise<ItinerarySession> {
+  async apply(userId: string, input: unknown, transaction?: PoolClient): Promise<ItinerarySession> {
     const command = itineraryEditSchema.parse(input);
-    const current = await this.sessions.getAuthoritative(userId);
+    const current = transaction ? await this.sessions.getAuthoritativeInTransaction(userId, transaction) : await this.sessions.getAuthoritative(userId);
     if (!current?.itinerary || current.id !== command.tripId || (current.revision ?? 0) !== command.expectedRevision) throw new PersistenceError('conflict');
     const itinerary = structuredClone(current.itinerary);
     const day = itinerary.days.find((entry) => entry.day === command.day);
     if (!day) throw new Error('Choose an existing itinerary day.');
     if (day[command.target] === command.value) return current;
     day[command.target] = command.value;
-    return this.sessions.commitEdit(userId, command.tripId, command.expectedRevision, itinerary);
+    return this.sessions.commitEdit(userId, command.tripId, command.expectedRevision, itinerary, transaction);
   }
 }

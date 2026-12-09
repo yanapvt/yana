@@ -5,7 +5,7 @@ import { getConversationControlPlane } from '../orchestration/ConversationContro
 import { getCanonicalMessageProcessor } from '../services/CanonicalMessageProcessor.js';
 import { createWebsiteConversationEvent } from '../orchestration/CanonicalConversationEvent.js';
 import { getItineraryWorkspaceService } from '../services/ItineraryWorkspaceService.js';
-import { ItineraryEditService, itineraryEditSchema, resolveItineraryEdit } from '../services/ItineraryEditService.js';
+import { itineraryEditSchema, resolveItineraryEdit } from '../services/ItineraryEditService.js';
 import { getItinerarySessionService } from '../services/itinerarySessionService.js';
 import { getFormTokenService } from '../services/formTokenService.js';
 import { validateSemanticUI, renderWebsiteDecision } from '../orchestration/SemanticUI.js';
@@ -92,10 +92,12 @@ router.post(['/itinerary/:shareToken/state', '/itinerary/:shareToken/edit'], ass
     }
     if (command.tripId !== workspace.tripId || command.expectedRevision !== workspace.currentVersion) throw new PersistenceError('conflict');
     const validatedCommand = itineraryEditSchema.parse(command);
-    await processAction('ui_action', { action: 'edit_itinerary', command: validatedCommand }, async () => {
-    const changed = await new ItineraryEditService().apply(workspace.userId, validatedCommand);
-    const updated = await getItineraryWorkspaceService().createOrUpdateWorkspace(workspace.userId, changed.itinerary!, changed.criteria, 'Edited from website');
-    res.json({ ok: true, currentVersion: updated.currentVersion, selectedDay: updated.selectedDay, pendingChanges: [], lastSave: updated.lastSave });
+    await processAction('ui_action', { action: 'edit_itinerary', command: validatedCommand }, async (event) => {
+    const committed = await getConversationControlPlane().commitItineraryEdit(event);
+    const updated = await getItineraryWorkspaceService().updateWorkspaceState(req.params.shareToken, { pendingChanges: [] }).catch(() => null);
+    res.json({ ok: true, currentVersion: updated?.currentVersion ?? committed.revision,
+      selectedDay: updated?.selectedDay ?? workspace.selectedDay, pendingChanges: [],
+      lastSave: updated?.lastSave ?? new Date().toISOString() });
     });
     return;
   }
@@ -121,10 +123,32 @@ router.post(['/itinerary/:shareToken/state', '/itinerary/:shareToken/edit'], ass
   });
   });
   } catch (error) {
+    logItineraryWorkspaceFailure(req, error);
     const conflict = error instanceof PersistenceError && error.status === 'conflict' || error instanceof Error && error.message === 'Stale UI revision';
     res.status(conflict ? 409 : error instanceof PersistenceError ? 503 : 400).json({ error: conflict ? 'This plan has changed. Reload it before editing.' : error instanceof PersistenceError ? error.message : 'The edit was not saved. Check the day and replacement text, then reload and try again.' });
   }
 });
+
+function logItineraryWorkspaceFailure(req: Request, error: unknown): void {
+  if (process.env.NODE_ENV === 'production') return;
+  const value = error && typeof error === 'object'
+    ? error as { name?: unknown; code?: unknown; status?: unknown; stack?: unknown }
+    : undefined;
+  const stackFrames = typeof value?.stack === 'string'
+    ? value.stack.split('\n').slice(1, 13).map((frame) => {
+      const match = frame.match(/(?:[/\\])([^/\\()]+:\d+:\d+)\)?$/);
+      return match?.[1];
+    }).filter((frame): frame is string => Boolean(frame))
+    : [];
+  console.error('itinerary_workspace_request_failed', {
+    correlationId: req.headers['x-correlation-id'],
+    stage: 'workspace_route',
+    errorType: typeof value?.name === 'string' ? value.name : 'Error',
+    code: typeof value?.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value.code) ? value.code : undefined,
+    persistenceStatus: value?.status === 'conflict' || value?.status === 'failed' ? value.status : undefined,
+    stackFrames,
+  });
+}
 
 function renderWorkspacePage(
   shareToken: string,

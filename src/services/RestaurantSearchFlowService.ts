@@ -13,7 +13,7 @@ export interface RestaurantSearchFlowContext {
 }
 
 export interface RestaurantSearchFlowResult {
-  status: 'browse_results' | 'validation_failed' | 'provider_not_connected';
+  status: 'browse_results' | 'no_results' | 'validation_failed' | 'provider_not_connected';
   reply: string;
   criteria: RestaurantSearchCriteria;
   browseResponse?: RestaurantBrowseResponse;
@@ -59,10 +59,10 @@ export class RestaurantSearchFlowService {
 
     if (rankedResults.length === 0) {
       return {
-        status: 'provider_not_connected',
+        status: 'no_results',
         criteria,
         browseResponse,
-        reply: this.buildProviderNotConnectedReply(criteria),
+        reply: this.buildNoResultsReply(criteria),
       };
     }
 
@@ -97,7 +97,11 @@ export class RestaurantSearchFlowService {
   }
 
   private buildProviderNotConnectedReply(criteria: RestaurantSearchCriteria): string {
-    return `I have your dining request for ${criteria.location ?? 'your destination'}, but I cannot complete the restaurant check at this moment. Please send "search again" in a moment and I will retry.`;
+    return `Restaurant discovery is not connected in this YANA environment, so I can't fetch current listings for ${criteria.location ?? 'your destination'}. I haven't checked menus, table availability or reservations. You can ask again when discovery is enabled.`;
+  }
+
+  private buildNoResultsReply(criteria: RestaurantSearchCriteria): string {
+    return `I couldn't find restaurant matches for ${criteria.location ?? 'that search'}${criteria.additionalPreferences ? ` with ${criteria.additionalPreferences}` : ''}. I haven't verified menus or table availability. You could try a broader cuisine or preference.`;
   }
 
   private buildBrowseResultsReply(
@@ -113,8 +117,8 @@ export class RestaurantSearchFlowService {
       ...results.map((restaurant, index) => buildRestaurantResultText(index + 1, restaurant)),
       '',
       hasMore
-        ? 'Reply "next" to see the next 3 suggestions or "details 1" for more information. These are discovery matches, not confirmed reservations.'
-        : 'Which restaurant would you like more information about? Reply details 1, details 2, or details 3. Please contact the restaurant directly to confirm availability or reserve.',
+      ? 'These are Google Places discovery matches; menus and table availability have not been verified. Reply "next" for more suggestions or "details 1" for details.'
+        : 'These are Google Places discovery matches; menus, table availability and reservations have not been verified. Reply details 1, details 2, or details 3. Contact the restaurant directly to confirm.',
     ].filter((line): line is string => typeof line === 'string');
 
     return lines.join('\n');
@@ -196,7 +200,7 @@ function buildRestaurantResultText(displayNumber: number, restaurant: Restaurant
     restaurant.cuisine ? `Cuisine: ${restaurant.cuisine}` : undefined,
     restaurant.address,
     restaurant.googleMapsUri ? `Map: ${restaurant.googleMapsUri}` : undefined,
-    `Reply "details ${displayNumber}" for more information. Contact the restaurant directly to confirm availability or reserve.`,
+    `Google Places listing. Menus and availability are not verified. Reply "details ${displayNumber}" for more information; contact the restaurant directly to reserve.`,
   ].filter((line): line is string => typeof line === 'string' && line.length > 0).join('\n');
 }
 

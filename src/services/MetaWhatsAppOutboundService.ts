@@ -1,12 +1,17 @@
 import { env } from '../config/environment.js';
 import { getTextToSpeechService } from './TextToSpeechService.js';
 import { splitWhatsAppText, type WhatsAppOutboundMessage } from './twilioOutboundService.js';
+import { getConversationControlPlane } from '../orchestration/ConversationControlPlane.js';
+
+export interface MetaResultActionIds { request: string; details: string }
+type ResultActionIdentityIssuer = (userId: string, resultId: string) => Promise<MetaResultActionIds | null>;
 
 interface SendMetaOptions {
   voice?: boolean;
   from?: string;
   shouldContinue?: () => boolean | Promise<boolean>;
   onProviderAccepted?: (messageId?: string) => Promise<void>;
+  pendingSwitchButtons?: { confirm: string; decline: string };
 }
 
 export interface MetaRestaurantFlowInput {
@@ -21,8 +26,12 @@ const META_CAROUSEL_MIN_CARDS = 2;
 const META_CAROUSEL_MAX_CARDS = 10;
 const META_CAROUSEL_CARD_BODY_LIMIT = 159;
 const META_CAROUSEL_BODY_LIMIT = 1024;
+const META_INTERACTIVE_BUTTON_BODY_LIMIT = 1024;
 
 export class MetaWhatsAppOutboundService {
+  constructor(private readonly issueResultActions: ResultActionIdentityIssuer = (userId, resultId) =>
+    getConversationControlPlane().issueResultActionIdentities(userId, resultId)) {}
+
   async sendRestaurantPreferenceFlow(
     to: string,
     input: MetaRestaurantFlowInput
@@ -105,6 +114,21 @@ export class MetaWhatsAppOutboundService {
       return true;
     }
 
+    const buttonResult = await this.trySendResultButtonMessages(to, messages, options.shouldContinue);
+    if (buttonResult === 'sent') {
+      if (options.voice) {
+        const voiceText = messages.map((message) => message.body).join('\n\n');
+        if (!options.shouldContinue || await options.shouldContinue()) {
+          return (await this.sendVoiceReply(to, voiceText)) || true;
+        }
+      }
+      return true;
+    }
+    // Once a native result-button message has been attempted, do not send a
+    // second text/image copy after provider failure. That could create a
+    // duplicate result batch and confusing stale buttons.
+    if (buttonResult === 'failed') return false;
+
     let sentAny = false;
     for (const message of messages) {
       if (options.shouldContinue && !(await options.shouldContinue())) break;
@@ -127,7 +151,17 @@ export class MetaWhatsAppOutboundService {
 
   async sendWhatsAppReply(to: string, body: string, options: SendMetaOptions = {}): Promise<boolean> {
     if (options.shouldContinue && !(await options.shouldContinue())) return false;
-    const textSent = await this.sendGuardedText(to, body, options.shouldContinue, options.onProviderAccepted);
+    const buttons = options.pendingSwitchButtons;
+    const textSent = buttons
+      ? await this.sendMessage({
+          messaging_product: 'whatsapp', recipient_type: 'individual', to: toMetaRecipient(to), type: 'interactive',
+          interactive: { type: 'button', body: { text: truncateText(body, META_INTERACTIVE_BUTTON_BODY_LIMIT) },
+            action: { buttons: [
+              { type: 'reply', reply: { id: buttons.confirm, title: 'Yes, switch' } },
+              { type: 'reply', reply: { id: buttons.decline, title: 'Keep current' } },
+            ] } },
+        }, 'pending_switch_confirmation', options.onProviderAccepted)
+      : await this.sendGuardedText(to, body, options.shouldContinue, options.onProviderAccepted);
 
     if (!options.voice) {
       return textSent;
@@ -201,6 +235,13 @@ export class MetaWhatsAppOutboundService {
       return false;
     }
 
+    const actionIds = await Promise.all(carouselCards.map(message => message.resultId
+      ? this.issueResultActions(to, message.resultId).catch(() => null)
+      : Promise.resolve(null)));
+    // Never emit the former unbound `book 1` / `details 1` callback IDs from a
+    // carousel. Without a current server-bound identity, use the text fallback.
+    if (actionIds.some(ids => !ids)) return false;
+
     const response = await this.sendMessage(
       {
         messaging_product: 'whatsapp',
@@ -214,7 +255,6 @@ export class MetaWhatsAppOutboundService {
           },
           action: {
             cards: carouselCards.map((message, index) => {
-              const displayNumber = index + 1;
               const isQuoteRequest = /request operator quote/i.test(message.body);
               return {
                 type: 'button',
@@ -229,7 +269,7 @@ export class MetaWhatsAppOutboundService {
                   text: buildCarouselCardBody(message.body),
                 },
                 action: {
-                  buttons: buildCarouselButtons(message, displayNumber, isQuoteRequest),
+                  buttons: buildCarouselButtons(message, isQuoteRequest, actionIds[index]!),
                 },
               };
             }),
@@ -244,6 +284,60 @@ export class MetaWhatsAppOutboundService {
     }
 
     return response;
+  }
+
+  /** Use native WhatsApp reply buttons when a result batch cannot use the
+   * carousel (for example a single result or results without public images).
+   * Action IDs are still issued by ControlPlane and are bound to the exact
+   * current result/workflow revision. */
+  private async trySendResultButtonMessages(
+    to: string,
+    messages: WhatsAppOutboundMessage[],
+    shouldContinue?: () => boolean | Promise<boolean>
+  ): Promise<'sent' | 'unavailable' | 'failed'> {
+    const hasIntro = messages.length > 1 && !messages[0]?.resultId;
+    const intro = hasIntro ? messages[0] : undefined;
+    const cards = hasIntro ? messages.slice(1) : messages;
+    if (cards.length < 1 || cards.length > META_CAROUSEL_MAX_CARDS ||
+        cards.some(card => !card.resultId)) return 'unavailable';
+
+    const actionIds = await Promise.all(cards.map(card =>
+      this.issueResultActions(to, card.resultId!).catch(() => null)));
+    if (actionIds.some(ids => !ids)) return 'unavailable';
+
+    if (intro?.body && shouldContinue && !(await shouldContinue())) return 'failed';
+    if (intro?.body && !(await this.sendGuardedText(to, intro.body, shouldContinue))) return 'failed';
+
+    for (const [index, card] of cards.entries()) {
+      if (shouldContinue && !(await shouldContinue())) return 'failed';
+      const ids = actionIds[index]!;
+      const isDiscoveryOnly = /discovery suggestion only/i.test(card.body);
+      const buttons: Array<Record<string, unknown>> = isDiscoveryOnly
+        ? [{ type: 'reply', reply: { id: ids.details, title: 'Details' } }]
+        : [{ type: 'reply', reply: {
+            id: ids.request,
+            title: /request operator quote/i.test(card.body) ? 'Request Quote' : 'Choose',
+          } }];
+      if (!isDiscoveryOnly) buttons.push({ type: 'reply', reply: { id: ids.details, title: 'Details' } });
+      const payload: Record<string, unknown> = {
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: toMetaRecipient(to),
+        type: 'interactive',
+        interactive: {
+          type: 'button',
+          body: { text: buildInteractiveResultBody(card) },
+          action: { buttons },
+        },
+      };
+      if (isPublicHttpsUrl(card.mediaUrl)) {
+        (payload.interactive as Record<string, unknown>).header = {
+          type: 'image', image: { link: card.mediaUrl },
+        };
+      }
+      if (!(await this.sendMessage(payload, 'result_buttons'))) return 'failed';
+    }
+    return 'sent';
   }
 
   private async sendVoiceReply(to: string, text: string): Promise<boolean> {
@@ -311,44 +405,61 @@ export class MetaWhatsAppOutboundService {
 
 function buildCarouselButtons(
   message: WhatsAppOutboundMessage,
-  displayNumber: number,
-  isQuoteRequest: boolean
+  isQuoteRequest: boolean,
+  actionIds: MetaResultActionIds
 ): Array<Record<string, unknown>> {
+  const smartViewUrl = extractBoundSmartViewUrl(message.body);
   const social = message.socialLinks?.find((link) => isPublicHttpsUrl(link.url));
   const isDiscoveryOnly = /discovery suggestion only/i.test(message.body);
-  const primary = social && isDiscoveryOnly
+  const primary = isDiscoveryOnly
     ? {
         type: 'quick_reply',
-        quick_reply: { id: `details ${displayNumber}`, title: 'Details' },
+        quick_reply: { id: actionIds.details, title: 'Details' },
       }
     : {
         type: 'quick_reply',
         quick_reply: {
-          id: `book ${displayNumber}`,
-          title: isQuoteRequest ? 'Request Quote' : 'Book Now',
+          id: actionIds.request,
+          title: isQuoteRequest ? 'Request Quote' : 'Choose',
         },
       };
 
-  if (social) {
+  if (smartViewUrl || social) {
+    const link = smartViewUrl ?? social!.url;
     return [
       primary,
       {
         type: 'url',
         url: {
-          link: social.url,
-          title: social.platform === 'instagram' ? '📷 Instagram' : '🔵 Facebook',
+          link,
+          title: smartViewUrl ? 'Open YANA' : social!.platform === 'instagram' ? '📷 Instagram' : '🔵 Facebook',
         },
       },
     ];
   }
 
+  if (isDiscoveryOnly) return [primary];
   return [
     primary,
     {
       type: 'quick_reply',
-      quick_reply: { id: `details ${displayNumber}`, title: 'Details' },
+        quick_reply: { id: actionIds.details, title: 'Details' },
     },
   ];
+}
+
+function extractBoundSmartViewUrl(body: string): string | undefined {
+  const line = body.split('\n').map(value => value.trim()).find(value => /^Smart view:/i.test(stripEmoji(value)));
+  if (!line) return undefined;
+  const match = line.match(/https:\/\/[^\s]+/i);
+  if (!match) return undefined;
+  try {
+    const url = new URL(match[0]);
+    const segments = url.pathname.split('/').filter(Boolean);
+    if (url.protocol !== 'https:' || segments.length !== 3 || segments[0] !== 'places' ||
+        segments[1] !== 'smart' || !segments[2] || !url.searchParams.get('selection')) return undefined;
+    return url.toString();
+  } catch { return undefined; }
 }
 
 function toMetaRecipient(value: string): string {
@@ -410,6 +521,24 @@ function buildCarouselCardBody(body: string): string {
   ].filter((line): line is string => typeof line === 'string' && line.trim().length > 0);
 
   return truncateText(compactLines.join('\n'), META_CAROUSEL_CARD_BODY_LIMIT);
+}
+
+function buildInteractiveResultBody(message: WhatsAppOutboundMessage): string {
+  const body = message.body;
+  const label = (line: string) => line.replace(/[\u2139\uFE0F]/gu, '').normalize('NFKD').replace(/\p{M}/gu, '')
+    .replace(/^[^\p{L}\p{N}]+/u, '').trimStart();
+  const hasBoundSmartView = Boolean(extractBoundSmartViewUrl(body));
+  const lines = body.split('\n').map(line => line.trim()).filter(Boolean)
+    .filter(line => hasBoundSmartView || !/^Smart view:/i.test(label(line)))
+    .filter(line => !/^View on Google Maps:/i.test(label(line)))
+    .filter(line => !/^Map:/i.test(label(line)))
+    .filter(line => !/^Book now:/i.test(label(line)))
+    .filter(line => !/^More info:/i.test(label(line)))
+    .map(line => line.replace(/^\*(.*)\*$/, '$1'));
+  const social = message.socialLinks?.find(link => isPublicHttpsUrl(link.url));
+  if (social) lines.push(`${social.platform === 'instagram' ? 'Instagram' : 'Facebook'}: ${social.url}`);
+  const compact = lines.join('\n');
+  return truncateText(compact || 'Choose an action for this travel result.', META_INTERACTIVE_BUTTON_BODY_LIMIT);
 }
 
 function detectCardEmoji(body: string): string {

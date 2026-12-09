@@ -9,6 +9,7 @@ import { ItineraryPlannerService } from './ItineraryPlannerService.js';
 import { RestaurantSearchSessionService, type RestaurantSearchSession } from './restaurantSearchSessionService.js';
 import { ExcursionSearchSessionService, type ExcursionSearchSession } from './excursionSearchSessionService.js';
 import { LogisticsSearchSessionService, type LogisticsSearchSession } from './logisticsSearchSessionService.js';
+import { setWorkflowLifecycleFixture } from '../tests/fixtures/workflowLifecycle.js';
 
 const userId = 'whatsapp:+94770000021';
 const key = `hotel-search:${userId}`;
@@ -23,7 +24,7 @@ describe('durable workflow recovery guarantees', () => {
     await original.saveResults(userId, criteria, [{ id: 'hotel-1', name: 'Selected Stay' }], 1);
     await original.selectHotel(userId, 1);
     await original.markSourcingConsentPending(userId);
-    await original.pause(userId);
+    await setWorkflowLifecycleFixture(original, userId, 'paused');
     const before = (await original.getAuthoritative(userId))!;
     expect(before.pendingSourcingConsent).toBe(true);
     expect(before.schemaVersion).toBe(WORKFLOW_SCHEMA_VERSION);
@@ -53,7 +54,7 @@ describe('durable workflow recovery guarantees', () => {
     expect((await loader.loadWithPaused(userId)).pausedSessions).toMatchObject([
       { id: before.id, schemaVersion: WORKFLOW_SCHEMA_VERSION, collectedFields: expect.objectContaining(criteria) },
     ]);
-    await restarted.resume(userId);
+    await setWorkflowLifecycleFixture(restarted, userId, 'active');
     expect(await new HotelSearchSessionService(new FixtureStateStore() as any, durable).get(userId))
       .toMatchObject({ id: before.id, lifecycleStatus: 'active', criteria,
         pendingSourcingConsent: true, revision: before.revision! + 1 });

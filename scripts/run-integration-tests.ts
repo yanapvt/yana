@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { integrationSafetyErrors } from './integration-safety.js';
 
 const checkOnly = process.argv.includes('--check-only');
+const requestedTests = process.argv.slice(2).filter((argument) => argument !== '--check-only');
 const database = process.env.POSTGRES_INTEGRATION_DB?.trim();
 const redisDb = process.env.REDIS_INTEGRATION_DB?.trim();
 const targetEnv = { ...process.env, POSTGRES_DB: database, REDIS_DB: redisDb };
@@ -25,7 +26,7 @@ if (checkOnly) process.exit(ready ? 0 : 1);
 if (!ready) process.exit(1);
 
 const vitest = fileURLToPath(new URL('../node_modules/vitest/vitest.mjs', import.meta.url));
-const child = spawn(process.execPath, [vitest, 'run', '--config', 'vitest.integration.config.ts'], {
+const child = spawn(process.execPath, [vitest, 'run', '--config', 'vitest.integration.config.ts', ...requestedTests], {
   stdio: 'inherit',
   env: { ...process.env, POSTGRES_DB: database!, REDIS_DB: redisDb! },
 });

@@ -32,12 +32,12 @@ export class WorkflowExecutorRegistry<TContext> {
   async execute(
     plan: OrchestrationResult,
     context: TContext,
-    options: { requireActiveFlow?: boolean; allowLegacyContinuation?: boolean } = {}
+    options: { requireActiveFlow?: boolean } = {}
   ): Promise<WorkflowExecutionResult> {
     // Executors are a backend-operation boundary, not a conversational
     // fallback. Only decisions that represent an already-authorised command
     // or provider execution may reach a vertical implementation.
-    if (!isAuthorisedExecutionAction(plan.decision.action) && !options.allowLegacyContinuation) {
+    if (!isAuthorisedExecutionAction(plan)) {
       return { handled: false };
     }
     const flow = plan.decision.targetFlow;
@@ -58,6 +58,11 @@ export class WorkflowExecutorRegistry<TContext> {
 
 /** DecisionEngine owns intent/clarification/continuation. The registry accepts
  * only concrete operations after that decision has been validated. */
-function isAuthorisedExecutionAction(action: OrchestrationResult['decision']['action']): boolean {
-  return action === 'execute_search' || action === 'handle_command';
+function isAuthorisedExecutionAction(plan: OrchestrationResult): boolean {
+  if (plan.decision.action === 'execute_search') return true;
+  // These commands only read or page existing results. Booking, resumption,
+  // reset and unclassified compatibility commands cannot reach vertical code
+  // without an operation-bound CORE transition.
+  return plan.decision.action === 'handle_command' &&
+    ['details', 'next', 'status'].includes(plan.analysis.command ?? '');
 }

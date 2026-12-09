@@ -25,6 +25,8 @@ export interface HotelBrowseResult {
 export interface HotelBrowseResponse {
   results: HotelBrowseResult[];
   provider: 'google_places' | 'hotel_inventory';
+  /** Raw provider candidates existed, but none could be verified in the requested area. */
+  locationMismatch?: boolean;
 }
 
 interface GooglePlacesHotelBrowsingConfig {
@@ -108,9 +110,15 @@ export class GooglePlacesHotelBrowsingService {
 
     const data = (await response.json()) as GooglePlacesSearchTextResponse;
 
+    const places = data.places ?? [];
+    const matchingPlaces = criteria.location?.trim()
+      ? places.filter((place) => isAddressInRequestedLocation(place.formattedAddress, criteria.location!))
+      : places;
+
     return {
       provider: 'google_places',
-      results: (data.places ?? []).slice(0, options.maxResults ?? 9).map((place) => ({
+      locationMismatch: places.length > 0 && matchingPlaces.length === 0,
+      results: matchingPlaces.slice(0, options.maxResults ?? 9).map((place) => ({
         id: place.id,
         googlePlaceId: place.id,
         name: place.displayName?.text ?? 'Hotel result',
@@ -187,6 +195,28 @@ export class GooglePlacesHotelBrowsingService {
 
     return `${publicBaseUrl.replace(/\/$/, '')}/media/google-place-photo?name=${encodeURIComponent(photoName)}`;
   }
+}
+
+/**
+ * Places text search can return similarly named or geographically distant
+ * listings. Treat the formatted address as the location boundary and fail
+ * closed when it does not contain every meaningful part of the requested
+ * locality. Numeric district/postcode suffixes (for example Colombo 03) are
+ * intentionally ignored because addresses commonly use postal codes instead.
+ */
+function isAddressInRequestedLocation(address: string | undefined, requestedLocation: string): boolean {
+  if (!address?.trim()) return false;
+  const normalize = (value: string) => value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+  const requestedTokens = normalize(requestedLocation)
+    .split(/\s+/)
+    .filter((token) => token && !/^\d+$/.test(token));
+  const addressTokens = new Set(normalize(address).split(/\s+/).filter(Boolean));
+  return requestedTokens.length > 0 && requestedTokens.every((token) => addressTokens.has(token));
 }
 
 function compactSocialLinks(websiteUri?: string): SocialProfileLink[] | undefined {

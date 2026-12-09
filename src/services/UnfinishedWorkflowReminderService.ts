@@ -9,7 +9,7 @@ import { getLLMService } from './LLMService.js';
 type ReminderFlow = 'profile' | 'hotel' | 'restaurant' | 'excursion' | 'logistics' | 'itinerary';
 type FollowupType = 'unfinished_workflow' | 'confirmed_service_feedback';
 
-/** One opt-in follow-up after 30 minutes of inactivity. The worker sends only through the
+/** A capped opt-in follow-up sequence after inactivity. The worker sends only through the
  * configured OpenWA path; Meta/Twilio need a separate approved-template adapter. */
 export class UnfinishedWorkflowReminderService {
   async onInbound(userId: string): Promise<void> {
@@ -41,8 +41,8 @@ export class UnfinishedWorkflowReminderService {
 
   async handlePreferenceMessage(userId: string, message: string): Promise<string | null> {
     const text = message.trim();
-    const stop = /^(stop reminders|don't remind me|do not remind me)$/i.test(text);
-    const start = /^(?:yes[, ]+)?(?:remind me|send me a reminder)(?: in 30 minutes| tomorrow)?$/i.test(text);
+    const stop = isStopReminderMessage(text);
+    const start = isStartReminderMessage(text);
     if (!stop && !start) return null;
     const result = await pool.query(`UPDATE user_preferences p SET proactive_messaging_enabled=$2,updated_at=NOW()
       FROM users u WHERE p.user_id=u.user_id AND u.phone_number=$1 RETURNING p.user_id`, [normalize(userId), start]);
@@ -73,13 +73,13 @@ export class UnfinishedWorkflowReminderService {
       SELECT u.user_id,'unfinished_workflow',NOW() + ($4::text)::interval,$2::jsonb,$3::jsonb
       FROM users u JOIN user_preferences p ON p.user_id=u.user_id
       WHERE u.phone_number=$1 AND p.proactive_messaging_enabled=true`,
-    [normalize(userId), JSON.stringify({ flow: flows[0], flows }), JSON.stringify({ source: 'concierge' }), delay]);
+    [normalize(userId), JSON.stringify({ flow: flows[0], flows, sequence: 1 }), JSON.stringify({ source: 'concierge' }), delay]);
   }
 
   async processOne(): Promise<'idle' | 'sent' | 'skipped' | 'retry'> {
     if (!env.features.proactiveMessagingEnabled || env.whatsapp.provider !== 'openwa') return 'idle';
     const worker = randomUUID();
-    const claimed = await pool.query<{ notification_id: string; phone_number: string; flow: ReminderFlow; flows: ReminderFlow[] | null; notification_type: FollowupType; booking_id: string | null; attempt_count: number }>(
+    const claimed = await pool.query<{ notification_id: string; phone_number: string; flow: ReminderFlow; flows: ReminderFlow[] | null; sequence: number; notification_type: FollowupType; booking_id: string | null; attempt_count: number }>(
       `WITH candidate AS (
         SELECT notification_id FROM notifications
         WHERE notification_type IN ('unfinished_workflow','confirmed_service_feedback')
@@ -91,14 +91,19 @@ export class UnfinishedWorkflowReminderService {
       UPDATE notifications n SET status='processing',lease_owner=$1,
         lease_expires_at=NOW() + INTERVAL '2 minutes',attempt_count=attempt_count+1
       FROM candidate, users u WHERE n.notification_id=candidate.notification_id AND u.user_id=n.user_id
-      RETURNING n.notification_id,u.phone_number,n.content->>'flow' AS flow,n.content->'flows' AS flows,n.notification_type,n.booking_id,n.attempt_count`, [worker]
+      RETURNING n.notification_id,u.phone_number,n.content->>'flow' AS flow,n.content->'flows' AS flows,
+        COALESCE((n.content->>'sequence')::integer,1) AS sequence,n.notification_type,n.booking_id,n.attempt_count`, [worker]
     );
     const item = claimed.rows[0];
     if (!item) return 'idle';
     try {
       const preference = await pool.query<{ enabled: boolean }>(
-        `SELECT proactive_messaging_enabled AS enabled FROM user_preferences p
-         JOIN users u ON u.user_id=p.user_id WHERE u.phone_number=$1`, [item.phone_number]);
+        `SELECT p.proactive_messaging_enabled AND NOT EXISTS (
+           SELECT 1 FROM journey_inbound_events e
+           WHERE e.user_key IN ($1, 'whatsapp:' || $1) AND e.received_at>n.created_at
+         ) AS enabled FROM notifications n JOIN user_preferences p ON p.user_id=n.user_id
+         JOIN users u ON u.user_id=n.user_id
+         WHERE u.phone_number=$1 AND n.notification_id=$2`, [item.phone_number, item.notification_id]);
       const flows = item.notification_type === 'unfinished_workflow'
         ? (Array.isArray(item.flows) && item.flows.length ? item.flows : [item.flow]).filter(Boolean).slice(0, 3)
         : [item.flow];
@@ -118,12 +123,31 @@ export class UnfinishedWorkflowReminderService {
       if (!outbound.isConfigured()) throw new Error('Outbound unavailable');
       const services = relevantFlows.map(label).join(relevantFlows.length === 2 ? ' and ' : ', ');
       const fallback = item.notification_type === 'unfinished_workflow'
-        ? `Hello again. Your ${services} ${relevantFlows.length === 1 ? 'request is' : 'requests are'} still here. Would you like to finish ${relevantFlows.length === 1 ? 'it' : 'them'}? Reply “continue” whenever you're ready.`
+        ? unfinishedReminder(services, item.sequence)
         : `Hello again. How did your ${label(item.flow)} service go? I'd be glad to hear whether everything was as you hoped.`;
-      const wording = await this.composeFollowup(item.notification_type, services, fallback);
+      const wording = item.notification_type === 'unfinished_workflow'
+        ? fallback : await this.composeFollowup(item.notification_type, services, fallback);
       const sent = await outbound.sendWhatsAppReply(item.phone_number, wording);
       if (!sent) throw new Error('Delivery unavailable');
       await this.finish(item.notification_id, worker, 'sent');
+      if (item.notification_type === 'unfinished_workflow' && item.sequence < 3) {
+        // A new inbound turn cancels scheduled follow-ups. Keep the sequence
+        // finite even when the traveller remains opted in and inactive.
+        try {
+          await pool.query(`INSERT INTO notifications (user_id, notification_type, scheduled_at, content, metadata)
+            SELECT n.user_id,'unfinished_workflow',NOW() + ($3::text)::interval,$4::jsonb,$5::jsonb
+            FROM notifications n JOIN users u ON u.user_id=n.user_id
+              JOIN user_preferences p ON p.user_id=u.user_id
+            WHERE n.notification_id=$2 AND u.phone_number=$1 AND p.proactive_messaging_enabled=true
+              AND NOT EXISTS (SELECT 1 FROM journey_inbound_events e
+                WHERE e.user_key IN ($1, 'whatsapp:' || $1) AND e.received_at>n.created_at)`,
+          [item.phone_number, item.notification_id, item.sequence === 1 ? '24 hours' : '72 hours',
+            JSON.stringify({ flow: relevantFlows[0], flows: relevantFlows, sequence: item.sequence + 1 }),
+            JSON.stringify({ source: 'concierge', previousNotificationId: item.notification_id })]);
+        } catch {
+          console.warn('concierge_followup_reschedule_failed', { category: 'persistence' });
+        }
+      }
       return 'sent';
     } catch {
       await pool.query(`UPDATE notifications SET status='failed',next_attempt_at=NOW() + INTERVAL '1 hour',
@@ -166,11 +190,26 @@ export class UnfinishedWorkflowReminderService {
   }
 }
 
+function unfinishedReminder(services: string, sequence: number): string {
+  if (sequence >= 3) return `One last check-in about your ${services} request. If you still want help, reply “continue” and we can finish the details, review options, and discuss booking. You can also say “stop reminders”.`;
+  if (sequence === 2) return `Still planning your ${services} request? Reply “continue” to pick up where we left off. Once the details are ready, I can help you review options and take the next booking step if you choose.`;
+  return `Your ${services} request is saved. Reply “continue” when you're ready to finish the details. I can then help you review options and move toward booking if you choose.`;
+}
+
 function incomplete(session: { missingFields: string[]; state?: string }): boolean {
   return Boolean(session.missingFields.length || /awaiting|collect|form_sent|profile_required/i.test(session.state ?? ''));
 }
 
 function normalize(userId: string): string { return userId.replace(/^whatsapp:/, ''); }
+function isStopReminderMessage(text: string): boolean {
+  return /^(stop|unsubscribe|stop reminders|no more reminders|don't remind me|do not remind me)$/i.test(text.trim());
+}
+function isStartReminderMessage(text: string): boolean {
+  return /^(?:yes[, ]+)?(?:remind me|send me a reminder)(?: in 30 minutes| tomorrow)?$/i.test(text.trim());
+}
+export function isReminderPreferenceMessage(text: string): boolean {
+  return isStopReminderMessage(text) || isStartReminderMessage(text);
+}
 function label(flow: string | undefined): string {
   return ({ profile: 'travel profile', hotel: 'hotel', restaurant: 'dining', excursion: 'activity',
     logistics: 'transport', itinerary: 'itinerary' } as Record<string, string>)[flow ?? ''] ?? 'travel';

@@ -256,8 +256,24 @@ export interface SchemaFieldConditional {
 // ============================================================================
 
 export interface LLMDecisionOutput {
+  structuredOperation?:
+    | { action: 'update_draft'; workflow: 'hotel' | 'restaurant' | 'excursion' | 'logistics';
+        workflowId: string; expectedRevision: number; fields: Record<string, unknown> }
+    | { action: 'submit_form'; formType: 'profile' | 'hotel' | 'restaurant' | 'excursion' | 'logistics' | 'itinerary' | 'excursion_booking' | 'logistics_booking';
+        workflowId: string | null; expectedRevision: number | null; payloadDigest: string }
+    | { action: 'edit_itinerary'; workflowId: string; expectedRevision: number;
+        command: Record<string, unknown> }
+    | { action: 'workflow_transition'; operation: 'create' | 'switch' | 'pause' | 'resume' | 'update';
+        intent: string;
+        source: { workflow: 'hotel' | 'restaurant' | 'excursion' | 'logistics' | 'itinerary'; id: string; expectedRevision: number; expectedLifecycleStatus: 'active' | 'paused' } | null;
+        target: { workflow: 'hotel' | 'restaurant' | 'excursion' | 'logistics' | 'itinerary'; id: string | null; expectedRevision: number | null; expectedLifecycleStatus: 'absent' | 'active' | 'paused' } | null;
+        criteria: Record<string, unknown>;
+        destinationUpdate?: { action: 'set' | 'compare' | 'clear'; destinations: string[] } };
   contractVersion?: '2.0';
   responseText?: string;
+  knowledgeRequest?: { destinations: string[]; topics: string[]; informationNeed: string;
+    contextAction?: 'set' | 'compare' | 'reference' | 'none' };
+  destinationUpdate?: { action: 'set' | 'compare' | 'clear'; destinations: string[] };
   intent: string;
   intentConfidence?: number;
   ambiguity?: { isAmbiguous: boolean; alternatives: string[]; reason?: string };
@@ -283,6 +299,11 @@ export interface LLMDecisionOutput {
   confidence: number;
   reasoning?: string;
 }
+
+/** A persisted semantic reference for a pending switch confirmation. This is
+ * context only; CORE revalidates and reauthorizes it when the user confirms. */
+export type PendingWorkflowSwitch = Extract<NonNullable<LLMDecisionOutput['structuredOperation']>,
+  { action: 'workflow_transition' }> & { operation: 'switch' };
 
 // ============================================================================
 // Tool Call Types

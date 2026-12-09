@@ -48,6 +48,7 @@ const REQUIRED_TABLES = [
   'journey_event_checkpoints',
   'journey_inbound_events',
   'journey_workflow_transitions',
+  'website_result_action_tokens',
 ];
 
 const REQUIRED_INDEX_TYPES = {
@@ -82,6 +83,7 @@ const REQUIRED_INDEX_TYPES = {
     'traveller_memories_expiry_idx',
     'journey_inbound_events_correlation_idx',
     'journey_workflow_transitions_user_idx',
+    'website_result_action_tokens_expiry_idx',
   ],
   registered_accommodation_lookup: [
     'registered_accommodations_normalized_name_idx',
@@ -139,6 +141,11 @@ async function validateMigrations(): Promise<void> {
     '029_journey_workflow_transitions.sql',
     '030_journey_conversation_continuation.sql',
     '031_journey_outbound_question.sql',
+    '032_conversation_destination_context.sql',
+    '033_journey_event_lifecycle.sql',
+    '034_conversation_without_accepted_event.sql',
+    '035_journey_event_claim_lease.sql',
+    '036_website_result_action_tokens.sql',
   ];
 
   let allContent = '';

@@ -16,6 +16,7 @@ import { ConversationControlPlane } from '../orchestration/ConversationControlPl
 import { JourneyEventCheckpointService } from '../services/JourneyEventCheckpointService.js';
 import { FormTokenService } from '../services/formTokenService.js';
 import type { ItinerarySession } from '../services/itinerarySessionService.js';
+import { setWorkflowLifecycleFixture } from '../tests/fixtures/workflowLifecycle.js';
 
 const phone = '+94770000991';
 const traveller = `whatsapp:${phone}`;
@@ -111,7 +112,7 @@ describe('architecture persistence against PostgreSQL', () => {
       await original.saveResults(traveller, criteria, [{ id: 'hotel-recovery-1', name: 'Beach Stay' }], 1);
       await original.selectHotel(traveller, 1);
       await original.markSourcingConsentPending(traveller);
-      await original.pause(traveller);
+      await setWorkflowLifecycleFixture(original, traveller, 'paused');
       const before = (await original.getAuthoritative(traveller))!;
       await liveCache.deleteKey(`hotel-search:${traveller}`);
       const restarted = new HotelSearchSessionService(restartedCache, new PostgresHotelSearchSessionRepository());

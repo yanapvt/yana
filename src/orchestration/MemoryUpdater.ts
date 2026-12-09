@@ -41,15 +41,8 @@ export class MemoryUpdater {
     if (typeof service.applyCriteriaPatch !== 'function') {
       return { status: 'degraded', reason: 'The active workflow executor owns this state transition' };
     }
-    const proposed = validateCriteria(flow, update.session.collectedFields, false);
-    const changed = Object.fromEntries(Object.entries(proposed).filter(([field, value]) =>
-      JSON.stringify(context.activeSession?.collectedFields[field]) !== JSON.stringify(value)));
-    const grounded = supportedWorkflowFields(flow, changed, context.message.text, {
-      existingFields: context.activeSession.collectedFields,
-      pendingField: expectedFieldForConversation(flow, context.pendingQuestion?.expectedAnswerType),
-      confirmedLocation: context.activeSession.pendingDecisions?.locationConfirmation,
-    });
-    if (Object.keys(grounded).length !== Object.keys(changed).length)
+    const proposed = validatedWorkflowPatch(context, update);
+    if (!proposed)
       return { status: 'failed', reason: 'The proposed field change lacks traveller evidence' };
     return service.applyCriteriaPatch(context.userId, context.activeSession.revision ?? 0, proposed);
   }
@@ -95,6 +88,23 @@ export class MemoryUpdater {
       reason: `No memory update needed for action ${decision.action}.`,
     };
   }
+}
+
+/** The same mutation-authority check is used by ordinary and shared transactions. */
+export function validatedWorkflowPatch(context: OrchestrationContext, update: MemoryUpdateResult): Record<string, unknown> | null {
+  if (update.profilePatch || !update.shouldPersist || !update.session || !context.activeSession ||
+      update.session.flow !== context.activeSession.flow) return null;
+  const flow = update.session.flow;
+  const proposed = validateCriteria(flow, update.session.collectedFields, false);
+  const changed = Object.fromEntries(Object.entries(proposed).filter(([field, value]) =>
+    JSON.stringify(context.activeSession?.collectedFields[field]) !== JSON.stringify(value)));
+  const grounded = supportedWorkflowFields(flow, changed, context.message.text, {
+    existingFields: context.activeSession.collectedFields,
+    pendingField: expectedFieldForConversation(flow, context.pendingQuestion?.expectedAnswerType) ??
+      context.activeSession.awaitedField,
+    confirmedLocation: context.activeSession.pendingDecisions?.locationConfirmation,
+  });
+  return Object.keys(grounded).length === Object.keys(changed).length ? proposed : null;
 }
 
 function buildProfilePatch(

@@ -12,6 +12,8 @@ export interface WhatsAppOutboundMessage {
   body: string;
   mediaUrl?: string;
   socialLinks?: SocialProfileLink[];
+  /** Internal stable identity; adapters must never serialize this field. */
+  resultId?: string;
 }
 
 const TWILIO_WHATSAPP_BODY_LIMIT = 1500;

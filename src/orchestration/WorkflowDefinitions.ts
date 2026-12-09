@@ -19,6 +19,9 @@ const fields: Record<string, z.ZodTypeAny> = {
   boardBasis: z.enum(['room_only', 'bnb', 'half_board', 'full_board', 'all_inclusive']),
   budgetPerNight: z.object({ amount: z.number().positive().finite(), currency: z.string().regex(/^[A-Z]{3}$/) }).strict(),
   interests: z.array(text).max(20),
+  destinationPlaceId: text,
+  destinationAddress: text,
+  destinationName: text,
 };
 export const WORKFLOW_DEFINITIONS = {
   hotel: { schema: 'search_hotels', required: ['location', 'checkinDate', 'checkoutDate', 'guests'], discoveryRequired: ['location'], providerSearchRequired: ['location'], requestRequired: ['location', 'checkinDate', 'checkoutDate', 'guests', 'rooms'],
@@ -28,7 +31,7 @@ export const WORKFLOW_DEFINITIONS = {
   excursion: { schema: 'search_excursions', required: ['destination'], discoveryRequired: ['destination'], providerSearchRequired: ['destination'], requestRequired: ['destination', 'preferredDate', 'preferredTime', 'guests', 'budget'],
     fields: ['destination', 'preferredDate', 'preferredTime', 'guests', 'category', 'tourType', 'budget', 'duration', 'fitnessLevel', 'activityType', 'experienceCategory', 'additionalPreferences'] },
   logistics: { schema: 'search_transport', required: ['pickupLocation', 'destination', 'pickupDate', 'passengers'], discoveryRequired: [], providerSearchRequired: ['pickupLocation', 'destination', 'pickupDate', 'pickupTime', 'passengers'], requestRequired: ['pickupLocation', 'destination', 'pickupDate', 'pickupTime', 'passengers'],
-    fields: ['pickupLocation', 'destination', 'pickupDate', 'pickupTime', 'passengers', 'vehicleType', 'luggage', 'childSeatsRequired', 'accessibility', 'journeyType', 'preferredProvider', 'specialRequirements', 'flightNumber', 'budget', 'additionalPreferences'] },
+    fields: ['pickupLocation', 'destination', 'destinationPlaceId', 'destinationAddress', 'destinationName', 'pickupDate', 'pickupTime', 'passengers', 'vehicleType', 'luggage', 'childSeatsRequired', 'accessibility', 'journeyType', 'preferredProvider', 'specialRequirements', 'flightNumber', 'budget', 'additionalPreferences'] },
   itinerary: { schema: 'plan_itinerary', required: ['arrivalDate', 'departureDate', 'adults'], discoveryRequired: [], providerSearchRequired: ['arrivalDate', 'arrivalTime', 'departureDate', 'departureTime', 'adults', 'budget', 'travelStyle'], requestRequired: ['arrivalDate', 'arrivalTime', 'departureDate', 'departureTime', 'adults', 'budget', 'travelStyle'],
     fields: ['arrivalAirport', 'arrivalDate', 'arrivalTime', 'departureAirport', 'departureDate', 'departureTime', 'adults', 'children', 'childAges', 'budget', 'accommodationStyle', 'travelStyle', 'interests', 'preferredTransport', 'walkingPreference', 'specialRequirements', 'additionalPreferences'] },
 } as const;
@@ -83,8 +86,34 @@ export function missingFields(flow: OrchestrationFlow, input: Record<string, unk
 }
 
 export const decisionOutputSchema = z.object({
+  structuredOperation: z.discriminatedUnion('action', [
+    z.object({ action: z.literal('update_draft'), workflow: z.enum(['hotel', 'restaurant', 'excursion', 'logistics']),
+      workflowId: z.string().min(1).max(100), expectedRevision: z.number().int().nonnegative(), fields: z.record(z.unknown()) }).strict(),
+    z.object({ action: z.literal('submit_form'), formType: z.enum(['profile', 'hotel', 'restaurant', 'excursion', 'logistics', 'itinerary', 'excursion_booking', 'logistics_booking']),
+      workflowId: z.string().min(1).max(100).nullable(), expectedRevision: z.number().int().nonnegative().nullable(),
+      payloadDigest: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+    z.object({ action: z.literal('edit_itinerary'), workflowId: z.string().min(1).max(100),
+      expectedRevision: z.number().int().nonnegative(), command: z.record(z.unknown()) }).strict(),
+    z.object({ action: z.literal('workflow_transition'), operation: z.enum(['create', 'switch', 'pause', 'resume', 'update']),
+      intent: z.string().min(1).max(80),
+      source: z.object({ workflow: z.enum(['hotel', 'restaurant', 'excursion', 'logistics', 'itinerary']),
+        id: z.string().min(1).max(100), expectedRevision: z.number().int().nonnegative(),
+        expectedLifecycleStatus: z.enum(['active', 'paused']) }).strict().nullable(),
+      target: z.object({ workflow: z.enum(['hotel', 'restaurant', 'excursion', 'logistics', 'itinerary']),
+        id: z.string().min(1).max(100).nullable(), expectedRevision: z.number().int().nonnegative().nullable(),
+        expectedLifecycleStatus: z.enum(['absent', 'active', 'paused']) }).strict().nullable(),
+      criteria: z.record(z.unknown()),
+      destinationUpdate: z.object({ action: z.enum(['set', 'compare', 'clear']), destinations: z.array(text).max(2) }).strict().optional(),
+    }).strict(),
+  ]).optional(),
   contractVersion: z.literal('2.0').default('2.0'),
   responseText: z.string().trim().max(4096).default(''),
+  knowledgeRequest: z.object({ destinations: z.array(z.string().trim().min(1).max(80)).min(1).max(2),
+    topics: z.array(z.string().trim().min(1).max(80)).max(3),
+    informationNeed: z.string().trim().min(1).max(200),
+    contextAction: z.enum(['set', 'compare', 'reference', 'none']).optional() }).strict().optional(),
+  destinationUpdate: z.object({ action: z.enum(['set', 'compare', 'clear']),
+    destinations: z.array(z.string().trim().min(1).max(80)).max(2) }).strict().optional(),
   intent: z.string().min(1).max(80), parameters: z.record(z.unknown()).default({}),
   intentConfidence: z.number().finite().min(0).max(1).optional(),
   ambiguity: z.object({

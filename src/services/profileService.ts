@@ -10,6 +10,8 @@ import {
   PostgresServiceRequestRepository,
   type ServiceRequestRepository,
 } from '../storage/serviceRequestRepository.js';
+import type { PoolClient } from 'pg';
+import { PersistenceError } from '../storage/Persistence.js';
 
 type ServiceFormType = Exclude<FormType, 'profile'>;
 
@@ -23,17 +25,22 @@ export class ProfileService {
     return this.profileRepository.findByUserId(userId);
   }
 
-  saveProfile(userId: string, form: BasicProfileForm, expectedRevision?: number): Promise<StoredProfile> {
-    return this.profileRepository.upsert(userId, form, expectedRevision);
+  saveProfile(userId: string, form: BasicProfileForm, expectedRevision?: number, transaction?: PoolClient): Promise<StoredProfile> {
+    if (transaction && !(this.profileRepository instanceof PostgresProfileRepository)) throw new PersistenceError();
+    return this.profileRepository.upsert(userId, form, expectedRevision, transaction);
   }
 
   saveServiceRequest<T extends ServiceRequestForm>(
     userId: string,
     type: ServiceFormType,
     form: T,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    transaction?: PoolClient
   ): Promise<StoredServiceRequest<T>> {
-    return this.serviceRequestRepository.create(userId, type, form, idempotencyKey);
+    if (transaction && !(this.serviceRequestRepository instanceof PostgresServiceRequestRepository)) {
+      throw new PersistenceError();
+    }
+    return this.serviceRequestRepository.create(userId, type, form, idempotencyKey, transaction);
   }
 
   getServiceRequests(userId: string, type?: ServiceFormType): Promise<StoredServiceRequest[]> {

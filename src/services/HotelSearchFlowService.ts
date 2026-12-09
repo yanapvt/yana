@@ -232,6 +232,14 @@ export class HotelSearchFlowService {
     }
 
     const browseResponse = await this.browsingService.searchHotels(criteria, { maxResults });
+    if (browseResponse.locationMismatch) {
+      return {
+        status: 'validation_failed',
+        criteria,
+        browseResponse: { ...browseResponse, results: [] },
+        reply: `I couldn't verify hotel listings in ${criteria.location}. Could you confirm the town or area? I haven't shown hotels from other locations.`,
+      };
+    }
     const settings = await this.searchSettingsProvider.getSettings();
     const unfilteredGoogleResults = browseResponse.results;
     let explorationResults = unfilteredGoogleResults.filter((hotel) =>

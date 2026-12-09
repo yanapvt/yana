@@ -64,12 +64,22 @@ describe('canonical interpretation and backend validation', () => {
     expect(() => decisionOutputSchema.parse({ ...proposal, responseText: 'Availability and prices are not confirmed.' })).not.toThrow();
   });
   it.each([
-    { parameters: [] }, { missingFields: [2] }, { suggestedAction: 'charge' }, { confidence: 2 }, { bookingConfirmed: true },
+    { parameters: [] }, { missingFields: [2] }, { suggestedAction: 'charge' },
   ])('rejects malformed structured outputs at the real service boundary %j', async (invalid) => {
     const result = { intent: 'search_hotels', parameters: {}, missingFields: [], suggestedAction: 'ask_missing', confidence: 0.9, ...invalid };
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(result) } }] }) }));
     await expect(new LLMService({ provider: 'groq', apiKey: 'fixture-key' }).decide({ userMessage: 'fixture' })).rejects.toMatchObject({ code: 'PARSE_ERROR' });
     expect(() => decisionOutputSchema.parse(result)).toThrow();
+  });
+  it('normalizes out-of-range confidence to zero and discards untrusted extra model fields', async () => {
+    const result = { intent: 'search_hotels', parameters: {}, missingFields: [], suggestedAction: 'ask_missing',
+      confidence: 2, bookingConfirmed: true };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true,
+      json: async () => ({ choices: [{ message: { content: JSON.stringify(result) } }] }) }));
+    const normalized = await new LLMService({ provider: 'groq', apiKey: 'fixture-key' }).decide({ userMessage: 'fixture' });
+    expect(normalized.confidence).toBe(0);
+    expect(normalized).not.toHaveProperty('bookingConfirmed');
+    expect(() => decisionOutputSchema.parse(normalized)).not.toThrow();
   });
   it('requires clarification for unrequested changes and ignores a losing proposal', () => {
     const context: OrchestrationContext = { userId: 'fixture', profileComplete: true, metadata: {},

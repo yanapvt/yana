@@ -3,6 +3,25 @@ import type { InboundMessage, StoredProfile } from '../types/index.js';
 import { ContextBuilder, modelContext } from './ContextBuilder.js';
 
 describe('ContextBuilder', () => {
+  it('starts a new conversation and a reset conversation in Explore without creating a workflow', () => {
+    const inboundMessage: InboundMessage = {
+      messageId: 'SM-new-explore', from: 'whatsapp:+15550000000', to: 'whatsapp:+14155238886',
+      timestamp: new Date('2026-11-30T00:00:00Z'), type: 'text', inputType: 'text',
+      content: { type: 'text', body: 'Where can I celebrate my honeymoon in Sri Lanka?' },
+    };
+    const builder = new ContextBuilder();
+    const fresh = builder.build({ inboundMessage, text: 'Where can I celebrate my honeymoon in Sri Lanka?', profileComplete: true });
+    const reset = builder.build({ inboundMessage, text: 'Where can I celebrate my honeymoon in Sri Lanka?', profileComplete: true,
+      continuation: { topic: null, pendingQuestion: null, destinationContext: null,
+        revision: 4, generation: 2, eventId: null },
+    });
+
+    expect(modelContext(fresh)).toMatchObject({ conversationTopic: 'explore', destinationContext: null });
+    expect(modelContext(reset)).toMatchObject({ conversationTopic: 'explore', destinationContext: null });
+    expect(fresh.activeSession).toBeUndefined();
+    expect(reset.activeSession).toBeUndefined();
+  });
+
   it('does not infer an answer type from a workflow field that contradicts the delivered question', () => {
     const inboundMessage: InboundMessage = {
       messageId: 'SM-guest-reply', from: 'whatsapp:+15550000000', to: 'whatsapp:+14155238886',
@@ -115,7 +134,7 @@ describe('ContextBuilder', () => {
     expect(context.activeSession?.collectedFields).toEqual({ location: 'Colombo' });
   });
 
-  it('keeps paused tasks in CORE while projecting only grounded active results to the model', () => {
+  it('projects bounded paused-workflow identities for lifecycle proposals without exposing paused results', () => {
     const inboundMessage: InboundMessage = {
       messageId: 'SM2', from: 'whatsapp:+15550000000', to: 'whatsapp:+14155238886',
       timestamp: new Date('2026-10-22T00:00:00.000Z'), type: 'text', inputType: 'text',
@@ -126,14 +145,17 @@ describe('ContextBuilder', () => {
         pendingDecisions: { locationConfirmation: 'Hikkaduwa' },
         requiredFields: ['location'], missingFields: [], verifiedResults: { source: 'google_places', retrievedAt: '2026-10-22T00:00:00Z',
           items: [{ position: 1, name: 'One' }, { position: 2, name: 'Two' }] } },
-      pausedSessions: [{ flow: 'hotel', activeSchema: 'search_hotels', collectedFields: { location: 'Galle' },
+      pausedSessions: [{ id: 'hotel-paused', revision: 4, lifecycleStatus: 'paused', flow: 'hotel', activeSchema: 'search_hotels', collectedFields: { location: 'Galle' },
         requiredFields: ['location', 'checkinDate'], missingFields: ['checkinDate'] }],
       metadata: { correlationId: 'corr-2', channel: 'website_ui', eventType: 'ui_selection' } });
 
     const projected = modelContext(context);
     expect(projected.verifiedResults?.items[1]).toEqual({ position: 2, name: 'Two' });
     expect(projected.sessionState?.pendingDecisions).toEqual({ locationConfirmation: 'Hikkaduwa' });
-    expect(projected.pausedTasks).toBeUndefined();
+    expect(projected.pausedTasks).toEqual([{ currentIntent: 'hotel', activeSchema: 'search_hotels', revision: 4,
+      lifecycleStatus: 'paused', state: undefined, collectedFields: { location: 'Galle' },
+      requiredFields: ['location', 'checkinDate'], missingFields: ['checkinDate'],
+      id: 'hotel-paused', updatedAt: undefined, pendingDecisions: undefined }]);
     expect(projected).toMatchObject({ channel: 'website_ui', eventType: 'ui_selection' });
   });
 

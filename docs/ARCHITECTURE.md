@@ -44,7 +44,7 @@ WhatsApp user
 ### Prompt and context integration (2026-10-21)
 
 `src/orchestration/PromptService.ts` owns the YANA core system instructions and
-the purpose contracts `decision`, `hotel-extraction`, and `response`.
+the purpose contracts `decision` and `response`.
 `LLMService` sends these instructions in the system role and serialized request
 data separately in the user role for OpenAI-compatible providers. The interpreter
 forwards the actual Orchestrator-generated prompt instead of discarding it.
@@ -56,8 +56,10 @@ The production paths are:
   PromptService -> LLMDecisionInterpreter -> LLMService.decide -> HTTP transport.
 - Active hotel routing: webhook -> ConversationControlPlane.interpret -> the
   same ContextBuilder, interpreter, DecisionEngine and decision transport.
-- Optional hotel extraction: HotelIntakeService -> LLMService.extractHotelCriteria
-  -> the dedicated JSON extraction instructions and HTTP transport.
+- Hotel interpretation: canonical webhook -> ConversationControlPlane ->
+  ContextBuilder -> the shared decision interpreter -> DecisionEngine and
+  authorized workflow services. The deprecated HotelIntakeService surface is
+  cleanup-only and cannot collect fields or call a vertical-specific prompt.
 - Response wording: ConversationManager -> its default adapter ->
   LLMService.generateUIContent -> response instructions and HTTP transport.
 

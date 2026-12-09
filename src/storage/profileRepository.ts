@@ -3,10 +3,11 @@ import type { BasicProfileForm, StoredProfile } from '../types/forms.js';
 import { basicProfileFormSchema } from '../validation/formSchemas.js';
 import { pool } from '../db/connection.js';
 import { PersistenceError } from './Persistence.js';
+import type { PoolClient } from 'pg';
 
 export interface ProfileRepository {
   findByUserId(userId: string): Promise<StoredProfile | null>;
-  upsert(userId: string, profile: BasicProfileForm, expectedRevision?: number): Promise<StoredProfile>;
+  upsert(userId: string, profile: BasicProfileForm, expectedRevision?: number, transaction?: PoolClient): Promise<StoredProfile>;
 }
 
 /**
@@ -20,7 +21,8 @@ export class InMemoryProfileRepository implements ProfileRepository {
     return Promise.resolve(structuredClone(this.profiles.get(userId) ?? null));
   }
 
-  upsert(userId: string, form: BasicProfileForm, expectedRevision?: number): Promise<StoredProfile> {
+  upsert(userId: string, form: BasicProfileForm, expectedRevision?: number, transaction?: PoolClient): Promise<StoredProfile> {
+    if (transaction) throw new PersistenceError();
     const existing = this.profiles.get(userId);
     if (expectedRevision !== undefined && (existing?.revision ?? 0) !== expectedRevision) throw new PersistenceError('conflict');
     const now = new Date();
@@ -85,14 +87,14 @@ export class PostgresProfileRepository implements ProfileRepository {
     };
   }
 
-  async upsert(userId: string, form: BasicProfileForm, expectedRevision?: number): Promise<StoredProfile> {
+  async upsert(userId: string, form: BasicProfileForm, expectedRevision?: number, transaction?: PoolClient): Promise<StoredProfile> {
     const phoneNumber = normalizePhoneNumber(userId);
     const phoneHash = crypto.createHash('sha256').update(phoneNumber).digest('hex');
     const now = new Date();
 
-    const client = await pool.connect();
+    const client = transaction ?? await pool.connect();
     try {
-      await client.query('BEGIN');
+      if (!transaction) await client.query('BEGIN');
 
       const userResult = await client.query<{ user_id: string }>(
         `INSERT INTO users (phone_number, phone_hash, created_at, updated_at)
@@ -184,7 +186,7 @@ export class PostgresProfileRepository implements ProfileRepository {
         [databaseUserId]
       );
 
-      await client.query('COMMIT');
+      if (!transaction) await client.query('COMMIT');
 
       const timestamps = profileResult.rows[0];
       return {
@@ -195,10 +197,10 @@ export class PostgresProfileRepository implements ProfileRepository {
         updatedAt: timestamps?.updated_at ?? now,
       };
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!transaction) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!transaction) client.release();
     }
   }
 }

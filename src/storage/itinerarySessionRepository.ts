@@ -1,5 +1,6 @@
 import { assertExpectedRevision, PersistenceError } from './Persistence.js';
 import { pool } from '../db/connection.js';
+import type { PoolClient } from 'pg';
 import { appendWorkflowTransition } from './WorkflowTransitionAudit.js';
 import type { ItinerarySession } from '../services/itinerarySessionService.js';
 
@@ -7,8 +8,8 @@ const ITINERARY_SESSIONS_KEY = 'yanaItinerarySessions';
 
 export interface ItinerarySessionRepository {
   findByWorkspaceTokenHash?(tokenHash: string): Promise<ItinerarySession | null>;
-  upsert(session: ItinerarySession, expectedRevision?: number): Promise<void>;
-  findLatestActiveByUserId(userId: string): Promise<ItinerarySession | null>;
+  upsert(session: ItinerarySession, expectedRevision?: number, transaction?: PoolClient): Promise<void>;
+  findLatestActiveByUserId(userId: string, transaction?: PoolClient): Promise<ItinerarySession | null>;
   clearActiveByUserId(userId: string): Promise<void>;
 }
 
@@ -23,12 +24,12 @@ export class PostgresItinerarySessionRepository implements ItinerarySessionRepos
     );
     return result.rows[0]?.session ?? null;
   }
-  async upsert(session: ItinerarySession, expectedRevision?: number): Promise<void> {
+  async upsert(session: ItinerarySession, expectedRevision?: number, transaction?: PoolClient): Promise<void> {
     const phoneNumber = normalizePhoneNumber(session.whatsappUserId);
-    const client = await pool.connect();
+    const client = transaction ?? await pool.connect();
 
     try {
-      await client.query('BEGIN');
+      if (!transaction) await client.query('BEGIN');
       const userResult = await client.query<{ user_id: string }>(
         `SELECT user_id FROM users WHERE phone_number = $1`,
         [phoneNumber]
@@ -79,18 +80,18 @@ export class PostgresItinerarySessionRepository implements ItinerarySessionRepos
         ]
       );
       await appendWorkflowTransition(client, 'itinerary', session);
-      await client.query('COMMIT');
+      if (!transaction) await client.query('COMMIT');
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!transaction) await client.query('ROLLBACK');
       throw error;
     } finally {
-      client.release();
+      if (!transaction) client.release();
     }
   }
 
-  async findLatestActiveByUserId(userId: string): Promise<ItinerarySession | null> {
+  async findLatestActiveByUserId(userId: string, transaction?: PoolClient): Promise<ItinerarySession | null> {
     const phoneNumber = normalizePhoneNumber(userId);
-    const result = await pool.query<PreferencesRow>(
+    const result = await (transaction ?? pool).query<PreferencesRow>(
       `SELECT user_preferences.notification_preferences
        FROM users
        JOIN user_preferences ON user_preferences.user_id = users.user_id
@@ -101,6 +102,7 @@ export class PostgresItinerarySessionRepository implements ItinerarySessionRepos
       .filter((session) => session.whatsappUserId === userId && session.state !== 'completed')
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
 
+    if (sessions.length > 1) throw new PersistenceError('conflict');
     return sessions[0] ?? null;
   }
 

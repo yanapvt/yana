@@ -1,7 +1,8 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { createHash } from 'node:crypto';
 import type { InboundMessage } from '../types/core.js';
 import { normalizeMetaWhatsAppInboundMessage } from '../utils/metaWhatsAppMessageNormalizer.js';
-import { createInboundConversationEvent, createWebsiteConversationEvent } from '../orchestration/CanonicalConversationEvent.js';
+import { createWebsiteConversationEvent } from '../orchestration/CanonicalConversationEvent.js';
 import { LLMServiceError } from '../services/LLMService.js';
 import { FixtureSessionRepository, FixtureStateStore } from '../tests/fixtures/sessionStorage.js';
 import { ContextBuilder } from '../orchestration/ContextBuilder.js';
@@ -9,19 +10,59 @@ import { ConversationControlPlane, getConversationControlPlane, initConversation
 import { WorkflowExecutorRegistry } from '../orchestration/WorkflowExecutorRegistry.js';
 const recentTurnsMock = vi.hoisted(() => vi.fn());
 const continuationLoadMock = vi.hoisted(() => vi.fn());
+const isolatedStateStoreMock = vi.hoisted(() => {
+  const values = new Map<string, unknown>();
+  return {
+    clear: () => values.clear(),
+    getJson: async <T>(key: string) => structuredClone((values.get(key) as T | undefined) ?? null),
+    setJson: async (key: string, value: unknown) => { values.set(key, structuredClone(value)); },
+    deleteKey: async (key: string) => values.delete(key),
+    deleteSessionState: async () => true,
+    connect: async () => undefined,
+    isConnected: () => true,
+    getClient: () => ({
+      set: async (key: string, value: string, options?: { NX?: boolean }) => {
+        if (options?.NX && values.has(key)) return null;
+        values.set(key, value);
+        return 'OK';
+      },
+      del: async (key: string) => Number(values.delete(key)),
+    }),
+  };
+});
+vi.mock('../services/StateStore.js', async (original) => {
+  const actual = await original<typeof import('../services/StateStore.js')>();
+  return { ...actual, getStateStore: () => isolatedStateStoreMock };
+});
+vi.mock('../db/connection.js', async (original) => {
+  const actual = await original<typeof import('../db/connection.js')>();
+  return { ...actual, pool: new Proxy(actual.pool, { get(target, key) {
+    if (key === 'connect') return async () => ({ query: async () => ({ rowCount: 1, rows: [{ user_id: 'fixture' }] }), release: () => undefined });
+    const value = Reflect.get(target, key, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  } }) };
+});
 vi.mock('../services/JourneyEventCheckpointService.js', () => ({ JourneyEventCheckpointService: class {
-  async accept() { return; }
+  async receive(event: any) { return { eventId: event.eventId, status: 'received', inserted: true, claimId: '00000000-0000-4000-8000-000000000001' }; }
+  async accept() { return true; }
+  async acceptInTransaction() { return true; }
+  async markOutcome() { return; }
   async recover() { return null; }
 } }));
 vi.mock('../services/ConversationContinuationService.js', () => ({ ConversationContinuationService: class {
   async load() { return continuationLoadMock(); }
+  async commitDestinationInTransaction(_event: any, expectedRevision: number, destinationContext: any) {
+    return { revision: expectedRevision + 1, destinationContext };
+  }
   async record() { return; }
   async reset() { return; }
+  async resetInTransaction() { return; }
 } }));
 vi.mock('../services/WorkflowLockService.js', () => ({ withWorkflowLock: async (_user: string, operation: () => Promise<unknown>) => operation() }));
 vi.mock('../db/repositories/MessageRepository.js', () => ({ MessageRepository: class {
   async findRecentByTraveller() { return recentTurnsMock(); }
   async appendConversationTurn() { return 'durable'; }
+  async markAssistantDelivery() { return; }
 } }));
 
 const handleMessageMock = vi.fn();
@@ -41,6 +82,7 @@ const getHotelSearchSessionMock = vi.fn();
 const saveProfileRequiredMock = vi.fn();
 const saveHotelFormSentMock = vi.fn();
 const saveAwaitingPreferencesMock = vi.fn();
+const applyHotelCriteriaPatchMock = vi.fn();
 const saveSearchingMock = vi.fn();
 const saveResultsMock = vi.fn();
 const selectHotelMock = vi.fn();
@@ -72,6 +114,7 @@ const buildRestaurantBrowseResultsPageReplyMock = vi.fn();
 const getExcursionSearchSessionMock = vi.fn();
 const saveExcursionFormSentMock = vi.fn();
 const saveExcursionAwaitingPreferencesMock = vi.fn();
+const applyExcursionCriteriaPatchMock = vi.fn();
 const saveExcursionSearchingMock = vi.fn();
 const saveExcursionResultsMock = vi.fn();
 const selectExperienceMock = vi.fn();
@@ -84,6 +127,7 @@ const buildExcursionBrowseResultsPageReplyMock = vi.fn();
 const getLogisticsSearchSessionMock = vi.fn();
 const saveTransportFormSentMock = vi.fn();
 const saveLogisticsAwaitingPreferencesMock = vi.fn();
+const applyLogisticsCriteriaPatchMock = vi.fn();
 const saveLogisticsSearchingMock = vi.fn();
 const saveLogisticsResultsMock = vi.fn();
 const selectTransportOptionMock = vi.fn();
@@ -103,6 +147,7 @@ const saveItineraryPlanningMock = vi.fn();
 const saveItineraryMock = vi.fn();
 const saveItineraryEditingMock = vi.fn();
 const setItineraryCurrentDayMock = vi.fn();
+const applyItineraryCriteriaPatchMock = vi.fn();
 const clearItinerarySessionMock = vi.fn();
 const pauseItinerarySessionMock = vi.fn();
 const resumeItinerarySessionMock = vi.fn();
@@ -158,10 +203,14 @@ vi.mock('../services/HotelSearchFlowService.js', () => ({
 vi.mock('../services/hotelSearchSessionService.js', () => ({
   getHotelSearchSessionService: () => ({
     getAuthoritative: getHotelSearchSessionMock,
+    getAuthoritativeInTransaction: getHotelSearchSessionMock,
     get: getHotelSearchSessionMock,
     saveProfileRequired: saveProfileRequiredMock,
     saveHotelFormSent: saveHotelFormSentMock,
     saveAwaitingPreferences: saveAwaitingPreferencesMock,
+    applyCriteriaPatch: applyHotelCriteriaPatchMock,
+    applyCriteriaPatchInTransaction: async (userId: string, expectedRevision: number, fields: Record<string, unknown>) =>
+      applyHotelCriteriaPatchMock(userId, expectedRevision, fields),
     saveSearching: saveSearchingMock,
     saveResults: (userId: string, criteria: unknown, results: unknown, offset: number, _expected?: unknown) => saveResultsMock(userId, criteria, results, offset),
     selectHotel: selectHotelMock,
@@ -173,6 +222,10 @@ vi.mock('../services/hotelSearchSessionService.js', () => ({
     clearHandoffConsentPending: clearHandoffConsentPendingMock,
     pauseOutbound: pauseHotelOutboundMock,
     pause: pauseHotelSearchSessionMock,
+    pauseInTransaction: async (userId: string) => pauseHotelSearchSessionMock(userId),
+    createDraftInTransaction: async (userId: string, fields: unknown, options: unknown) => saveAwaitingPreferencesMock(userId, fields, options),
+    resumeInTransaction: async (userId: string) => resumeHotelSearchSessionMock(userId),
+    invalidateAfterTransaction: async () => undefined,
     resume: resumeHotelSearchSessionMock,
     clear: clearHotelSearchSessionMock,
   }),
@@ -188,6 +241,7 @@ vi.mock('../services/handoff/HotelRecheckReceiptService.js', () => ({
 vi.mock('../services/restaurantSearchSessionService.js', () => ({
   getRestaurantSearchSessionService: () => ({
     getAuthoritative: getRestaurantSearchSessionMock,
+    getAuthoritativeInTransaction: getRestaurantSearchSessionMock,
     get: getRestaurantSearchSessionMock,
     saveRestaurantFormSent: saveRestaurantFormSentMock,
     saveAwaitingPreferences: saveRestaurantAwaitingPreferencesMock,
@@ -195,9 +249,17 @@ vi.mock('../services/restaurantSearchSessionService.js', () => ({
     saveSearching: saveRestaurantSearchingMock,
     saveResults: (userId: string, criteria: unknown, results: unknown, offset: number, _expected?: unknown) => saveRestaurantResultsMock(userId, criteria, results, offset),
     applyCriteriaPatch: applyRestaurantCriteriaPatchMock,
+    applyCriteriaPatchInTransaction: async (userId: string, expectedRevision: number, fields: Record<string, unknown>) => {
+      const outcome = await applyRestaurantCriteriaPatchMock(userId, expectedRevision, fields);
+      return outcome?.status === 'durable' ? outcome : { status: 'durable' };
+    },
     selectRestaurant: selectRestaurantMock,
     clear: clearRestaurantSearchSessionMock,
     pause: pauseRestaurantSearchSessionMock,
+    pauseInTransaction: async (userId: string) => pauseRestaurantSearchSessionMock(userId),
+    createDraftInTransaction: async (userId: string, fields: unknown, options: unknown) => saveRestaurantAwaitingPreferencesMock(userId, fields, options),
+    resumeInTransaction: async (userId: string) => resumeRestaurantSearchSessionMock(userId),
+    invalidateAfterTransaction: async () => undefined,
     resume: resumeRestaurantSearchSessionMock,
   }),
 }));
@@ -212,15 +274,23 @@ vi.mock('../services/RestaurantSearchFlowService.js', () => ({
 vi.mock('../services/excursionSearchSessionService.js', () => ({
   getExcursionSearchSessionService: () => ({
     getAuthoritative: getExcursionSearchSessionMock,
+    getAuthoritativeInTransaction: getExcursionSearchSessionMock,
     get: getExcursionSearchSessionMock,
     saveExcursionFormSent: saveExcursionFormSentMock,
     saveAwaitingPreferences: saveExcursionAwaitingPreferencesMock,
+    applyCriteriaPatch: applyExcursionCriteriaPatchMock,
+    applyCriteriaPatchInTransaction: async (userId: string, expectedRevision: number, fields: Record<string, unknown>) =>
+      applyExcursionCriteriaPatchMock(userId, expectedRevision, fields),
     saveSearching: saveExcursionSearchingMock,
     saveResults: (userId: string, criteria: unknown, results: unknown, offset: number, _expected?: unknown) => saveExcursionResultsMock(userId, criteria, results, offset),
     selectExperience: selectExperienceMock,
     saveProviderPending: saveProviderPendingMock,
     clear: clearExcursionSearchSessionMock,
     pause: pauseExcursionSearchSessionMock,
+    pauseInTransaction: async (userId: string) => pauseExcursionSearchSessionMock(userId),
+    createDraftInTransaction: async (userId: string, fields: unknown, options: unknown) => saveExcursionAwaitingPreferencesMock(userId, fields, options),
+    resumeInTransaction: async (userId: string) => resumeExcursionSearchSessionMock(userId),
+    invalidateAfterTransaction: async () => undefined,
     resume: resumeExcursionSearchSessionMock,
   }),
 }));
@@ -235,15 +305,23 @@ vi.mock('../services/ExcursionSearchFlowService.js', () => ({
 vi.mock('../services/logisticsSearchSessionService.js', () => ({
   getLogisticsSearchSessionService: () => ({
     getAuthoritative: getLogisticsSearchSessionMock,
+    getAuthoritativeInTransaction: getLogisticsSearchSessionMock,
     get: getLogisticsSearchSessionMock,
     saveTransportFormSent: saveTransportFormSentMock,
     saveAwaitingPreferences: saveLogisticsAwaitingPreferencesMock,
+    applyCriteriaPatch: applyLogisticsCriteriaPatchMock,
+    applyCriteriaPatchInTransaction: async (userId: string, expectedRevision: number, fields: Record<string, unknown>) =>
+      applyLogisticsCriteriaPatchMock(userId, expectedRevision, fields),
     saveSearching: saveLogisticsSearchingMock,
     saveResults: (userId: string, criteria: unknown, results: unknown, offset: number, _expected?: unknown) => saveLogisticsResultsMock(userId, criteria, results, offset),
     selectOption: selectTransportOptionMock,
     saveProviderPending: saveLogisticsProviderPendingMock,
     clear: clearLogisticsSearchSessionMock,
     pause: pauseLogisticsSearchSessionMock,
+    pauseInTransaction: async (userId: string) => pauseLogisticsSearchSessionMock(userId),
+    createDraftInTransaction: async (userId: string, fields: unknown, options: unknown) => saveLogisticsAwaitingPreferencesMock(userId, fields, options),
+    resumeInTransaction: async (userId: string) => resumeLogisticsSearchSessionMock(userId),
+    invalidateAfterTransaction: async () => undefined,
     resume: resumeLogisticsSearchSessionMock,
   }),
 }));
@@ -258,17 +336,26 @@ vi.mock('../services/LogisticsSearchFlowService.js', () => ({
 vi.mock('../services/itinerarySessionService.js', () => ({
   getItinerarySessionService: () => ({
     getAuthoritative: getAuthoritativeItineraryMock,
+    getAuthoritativeInTransaction: getAuthoritativeItineraryMock,
     commitEdit: commitItineraryEditMock,
     get: getItinerarySessionMock,
     saveFormSent: saveItineraryFormSentMock,
     saveAwaitingPreferences: saveItineraryAwaitingPreferencesMock,
+    createDraftInTransaction: async (userId: string, fields: Record<string, unknown>, options: { originalMessage?: string }) =>
+      saveItineraryAwaitingPreferencesMock(userId, fields, options),
+    applyCriteriaPatchInTransaction: async (userId: string, expectedRevision: number, fields: Record<string, unknown>) =>
+      applyItineraryCriteriaPatchMock(userId, expectedRevision, fields),
+    invalidateAfterTransaction: async () => undefined,
     savePlanning: saveItineraryPlanningMock,
     saveItinerary: saveItineraryMock,
     saveEditing: saveItineraryEditingMock,
     setCurrentDay: setItineraryCurrentDayMock,
     clear: clearItinerarySessionMock,
     pause: pauseItinerarySessionMock,
+    pauseInTransaction: async (userId: string) => pauseItinerarySessionMock(userId),
+    invalidateAfterTransaction: async () => undefined,
     resume: resumeItinerarySessionMock,
+    resumeInTransaction: async (userId: string) => resumeItinerarySessionMock(userId),
   }),
 }));
 
@@ -333,8 +420,11 @@ vi.mock('../services/LLMService.js', () => ({
     generateUIContent: generateUIContentMock,
   }),
   LLMServiceError: class LLMServiceError extends Error {
-    code = 'TEST';
-    retryable = false;
+    constructor(message: string, public readonly code = 'TEST', public readonly retryable = false,
+      public readonly providerDetails?: Record<string, unknown>) {
+      super(message);
+      this.name = 'LLMServiceError';
+    }
   },
 }));
 
@@ -365,23 +455,34 @@ vi.mock('../services/SpeechToTextService.js', () => {
 });
 
 import { SpeechToTextServiceError } from '../services/SpeechToTextService.js';
-import { processInboundMessage, processNormalizedInboundMessage, processWebhookPayload } from './webhook.js';
+import { processCanonicalInboundMessage, processNormalizedInboundMessage, processWebhookPayload } from './webhook.js';
 
 function pendingContinuation(topic: string, text: string, expectedAnswerType: string) {
   return { topic, pendingQuestion: { text, expectedAnswerType }, revision: 1,
     generation: 0, eventId: null };
 }
-const processWithContinuation = (message: InboundMessage, correlationId: string) =>
-  processInboundMessage(message, correlationId,
-    { event: createInboundConversationEvent(message, correlationId) });
-
+const processCanonicalReply = async (message: InboundMessage, correlationId: string) =>
+  (await processNormalizedInboundMessage({ ...message, messageId: correlationId }, correlationId)).reply;
+// Keep the old test-call spelling while migrating scenarios: it now deliberately
+// enters through canonical processing so these tests cannot validate a legacy bypass.
+const processInboundMessage = processCanonicalReply;
+function mockGeneralAnswer(responseText: string) {
+  llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry',
+    parameters: {}, missingFields: [], taskTransition: 'none',
+    suggestedAction: 'none', confidence: 0.97,
+    proposedAction: { name: 'none', arguments: {} }, responseText });
+}
 describe('webhook hotel search flow', () => {
   const previousLegacyFallback = process.env.LEGACY_CONVERSATION_ROUTING_FALLBACK;
   beforeEach(() => {
-    process.env.LEGACY_CONVERSATION_ROUTING_FALLBACK = 'true';
+    process.env.LEGACY_CONVERSATION_ROUTING_FALLBACK = 'false';
     workspaceServiceOverride = undefined;
     getAuthoritativeItineraryMock.mockImplementation((id: string) => getItinerarySessionMock(id));
+    // One-shot controlled semantic responses must never leak into the next
+    // customer case when an earlier test exits before consuming its proposal.
+    llmDecideMock.mockReset();
     vi.clearAllMocks();
+    isolatedStateStoreMock.clear();
     recentTurnsMock.mockReset().mockResolvedValue([]);
     continuationLoadMock.mockReset().mockResolvedValue(null);
     getNameStateMock.mockResolvedValue(null);
@@ -411,13 +512,16 @@ describe('webhook hotel search flow', () => {
     getItinerarySessionMock.mockResolvedValue(null);
     saveProfileRequiredMock.mockResolvedValue(undefined);
     saveHotelFormSentMock.mockResolvedValue(undefined);
+    applyHotelCriteriaPatchMock.mockResolvedValue({ status: 'durable' });
     saveRestaurantFormSentMock.mockResolvedValue(undefined);
     saveRestaurantAwaitingPreferencesMock.mockResolvedValue(undefined);
     saveRestaurantLocationConfirmationMock.mockResolvedValue(undefined);
     saveExcursionFormSentMock.mockResolvedValue(undefined);
     saveExcursionAwaitingPreferencesMock.mockResolvedValue(undefined);
+    applyExcursionCriteriaPatchMock.mockResolvedValue({ status: 'durable' });
     saveTransportFormSentMock.mockResolvedValue(undefined);
     saveLogisticsAwaitingPreferencesMock.mockResolvedValue(undefined);
+    applyLogisticsCriteriaPatchMock.mockResolvedValue({ status: 'durable' });
     saveItineraryFormSentMock.mockResolvedValue(undefined);
     saveItineraryAwaitingPreferencesMock.mockResolvedValue(undefined);
     saveSearchingMock.mockResolvedValue(undefined);
@@ -433,6 +537,7 @@ describe('webhook hotel search flow', () => {
     saveItineraryMock.mockResolvedValue(undefined);
     saveItineraryEditingMock.mockResolvedValue(undefined);
     setItineraryCurrentDayMock.mockResolvedValue(undefined);
+    applyItineraryCriteriaPatchMock.mockResolvedValue({ status: 'durable' });
     selectHotelMock.mockResolvedValue(null);
     markHandoffConsentPendingMock.mockResolvedValue(undefined);
     markSourcingConsentPendingMock.mockResolvedValue(undefined);
@@ -506,36 +611,28 @@ describe('webhook hotel search flow', () => {
     outOfScopeHandleMessageMock.mockResolvedValue(
       'YANA does not provide roadside repair. Are you safe?'
     );
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Are you safe? I cannot arrange roadside repair.' });
 
-    const reply = await processInboundMessage(buildTextMessage('I have a flat tyre'), 'corr-out-of-scope');
+    const reply = await processCanonicalReply(buildTextMessage('I have a flat tyre'), 'corr-out-of-scope');
 
     expect(reply).toContain('Are you safe?');
     expect(outOfScopeHandleMessageMock).toHaveBeenCalledWith(
       'whatsapp:+15550009999',
       'I have a flat tyre'
     );
-    expect(llmDecideMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
     expect(saveExcursionFormSentMock).not.toHaveBeenCalled();
     expect(saveTransportFormSentMock).not.toHaveBeenCalled();
   });
 
   it('keeps a complete exploratory hotel request in chat without a booking form', async () => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
-    const criteria = {
-      location: 'Galle',
-      checkinDate: '2026-06-12',
-      checkoutDate: '2026-06-15',
-      guests: 2,
-      boardBasis: 'bnb' as const,
-      budgetPerNight: {
-        amount: 120,
-        currency: 'USD',
-      },
-    };
-    llmDecideMock.mockResolvedValue({ intent: 'search_hotels', parameters: criteria,
-      missingFields: [], suggestedAction: 'none', confidence: 0.95,
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      fieldUpdates: {}, missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.95,
+      responseText: 'There are lovely stays around Galle, and I can help you explore them.',
       proposedAction: { name: 'none', arguments: {} } });
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('I want a hotel in Galle June 12 to June 15 for 2 guests under USD 120 per night'),
       'corr-webhook-1'
     );
@@ -544,9 +641,9 @@ describe('webhook hotel search flow', () => {
     expect(reply).not.toContain('/forms/hotel/');
     expect(handleMessageMock).not.toHaveBeenCalled();
     expect(handleCompletedIntakeMock).not.toHaveBeenCalled();
-    expect(saveAwaitingPreferencesMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999', expect.objectContaining({ location: 'Galle' }), expect.any(Object));
+    expect(saveAwaitingPreferencesMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
   });
 
   it('does not reuse a historical destination after reset without authoritative trip provenance', async () => {
@@ -558,7 +655,7 @@ describe('webhook hotel search flow', () => {
     llmDecideMock.mockResolvedValue({ intent: 'search_hotels', parameters: {},
       missingFields: ['location'], suggestedAction: 'ask_missing', confidence: 0.95 });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('I am looking for a place to stay too'), 'corr-hotel-reuse-trip-area');
 
     expect(reply).not.toContain('Colombo');
@@ -578,7 +675,7 @@ describe('webhook hotel search flow', () => {
       missingFields: [], suggestedAction: 'none', confidence: 0.95,
       responseText: naturalReply });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('colonial, must have a pool too'), 'corr-hotel-natural-preference');
 
     expect(reply).toBe(naturalReply);
@@ -617,7 +714,7 @@ describe('webhook hotel search flow', () => {
       criteria: { location: 'Negambo' }, reply: 'Here are stays near Negambo beach.',
       browseResponse: { results: [] } });
 
-    const areaReply = await processInboundMessage(
+    const areaReply = await processCanonicalReply(
       buildTextMessage('Change my hotel area to Negambo, close to the beach'), 'corr-hotel-area-change');
     expect(areaReply).toContain('check-in and check-out dates');
     expect(hotel.criteria.location).toBe('Colombo');
@@ -631,7 +728,7 @@ describe('webhook hotel search flow', () => {
       missingFields: [], suggestedAction: 'ask_missing', confidence: 0.95,
       proposedAction: { name: 'none', arguments: {} },
       responseText: 'Galle has boutique stays and larger hotels. What style interests you?' });
-    const reply = await processInboundMessage(buildTextMessage('What hotels are around Galle?'), 'corr-hotel-explore');
+    const reply = await processCanonicalReply(buildTextMessage('What hotels are around Galle?'), 'corr-hotel-explore');
     expect(reply).toContain('boutique stays');
     expect(reply).not.toContain('/forms/hotel/');
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
@@ -655,6 +752,188 @@ describe('webhook hotel search flow', () => {
     accepted.mockRestore();
   });
 
+  it('keeps a honeymoon destination question in Explore and reconciles Mirissa without mutating an excursion', async () => {
+    const excursion = { id: 'excursion-honeymoon-context', revision: 4, lifecycleStatus: 'active',
+      state: 'awaiting_preferences', stage: 'awaiting_preferences', criteria: { destination: 'Ella' },
+      normalizedCriteria: { destination: 'Ella' }, results: [], resultBatches: [], nextOffset: 0,
+      updatedAt: '2026-11-21T00:00:00.000Z' };
+    getExcursionSearchSessionMock.mockResolvedValue(excursion);
+    llmDecideMock.mockResolvedValueOnce({ intent: 'general_inquiry', parameters: {}, missingFields: [],
+      taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.95,
+      proposedAction: { name: 'search', arguments: {} },
+      responseText: 'Which part of Sri Lanka would you like to celebrate your honeymoon in?',
+      followUpQuestion: { text: 'Which part of Sri Lanka would you like to celebrate your honeymoon in?',
+        expectedAnswerType: 'destination' } });
+
+    const first = await processNormalizedInboundMessage(
+      buildTextMessage('Where can I celebrate my honeymoon in Sri Lanka?'), 'corr-honeymoon-explore'
+    );
+    expect(first.reply).toContain('Which part of Sri Lanka');
+    expect(handleExcursionBrowseSearchMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+
+    continuationLoadMock.mockResolvedValue(pendingContinuation('explore',
+      'Which part of Sri Lanka would you like to celebrate your honeymoon in?', 'destination'));
+    llmDecideMock.mockResolvedValueOnce({ intent: 'general_inquiry', parameters: { destination: 'Mirissa' },
+      missingFields: [], taskTransition: 'continue', suggestedAction: 'none', confidence: 0.95,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Mirissa is a southern coastal destination. What kind of honeymoon experience would you enjoy?' });
+    const second = await processNormalizedInboundMessage(buildTextMessage('In Mirissa'), 'corr-honeymoon-mirissa');
+    expect(second.reply).toContain('Mirissa');
+    expect(excursion).toMatchObject({ id: 'excursion-honeymoon-context', revision: 4,
+      lifecycleStatus: 'active', criteria: { destination: 'Ella' } });
+    expect(saveExcursionAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(saveExcursionSearchingMock).not.toHaveBeenCalled();
+    expect(handleExcursionBrowseSearchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'Can we plan a day itinerary?',
+    'I want to plan an itinerary.',
+  ])('creates an authorized itinerary draft through canonical ingress for: %s', async (text) => {
+    let restaurant: any = { id: 'restaurant-before-itinerary', revision: 4,
+      lifecycleStatus: 'active', state: 'showing_results', stage: 'results',
+      criteria: { location: 'Colombo' }, normalizedCriteria: { location: 'Colombo' },
+      results: [], resultBatches: [], nextOffset: 0, updatedAt: '2026-11-21T00:00:00.000Z' };
+    let itinerary: any = null;
+    getRestaurantSearchSessionMock.mockImplementation(async () => restaurant);
+    getItinerarySessionMock.mockImplementation(async () => itinerary);
+    pauseRestaurantSearchSessionMock.mockImplementation(async () => {
+      restaurant = { ...restaurant, lifecycleStatus: 'paused', revision: restaurant.revision + 1 };
+    });
+    saveItineraryAwaitingPreferencesMock.mockImplementation(async (userId: string, fields: Record<string, unknown>, options: { originalMessage?: string }) => {
+      itinerary = { id: 'itinerary-draft-1', userId, revision: 1, lifecycleStatus: 'active',
+        state: 'awaiting_preferences', stage: 'awaiting_preferences', criteria: fields,
+        normalizedCriteria: fields, originalMessage: options.originalMessage,
+        results: [], resultBatches: [], nextOffset: 0, updatedAt: '2026-11-21T00:01:00.000Z' };
+    });
+    llmDecideMock.mockResolvedValue({ intent: 'itinerary_plan', parameters: {}, missingFields: [],
+      taskTransition: 'switch', suggestedAction: 'none', confidence: 0.98,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'itinerary_plan',
+        source: { workflow: 'restaurant', id: 'restaurant-before-itinerary', expectedRevision: 4,
+          expectedLifecycleStatus: 'active' },
+        target: { workflow: 'itinerary', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: {} },
+      responseText: 'I can help plan a day itinerary. What date are you considering?',
+      followUpQuestion: { text: 'What date are you considering?', expectedAnswerType: 'date' } });
+
+    const result = await processNormalizedInboundMessage(buildTextMessage(text), `corr-itinerary-entry-${text.length}`);
+
+    expect(result.reply).toContain('What date are you considering?');
+    expect(restaurant).toMatchObject({ lifecycleStatus: 'paused', revision: 5,
+      criteria: { location: 'Colombo' } });
+    expect(itinerary).toMatchObject({ lifecycleStatus: 'active', revision: 1, criteria: {},
+      originalMessage: text });
+    expect(saveItineraryAwaitingPreferencesMock).toHaveBeenCalledOnce();
+    expect(planItineraryMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
+  });
+
+  it('persists an empty itinerary draft through CORE when Explore has no active workflow', async () => {
+    let itinerary: any = null;
+    getItinerarySessionMock.mockImplementation(async () => itinerary);
+    saveItineraryAwaitingPreferencesMock.mockImplementation(async (userId: string, fields: Record<string, unknown>, options: { originalMessage?: string }) => {
+      itinerary = { id: 'itinerary-explore-draft', userId, revision: 1, lifecycleStatus: 'active',
+        state: 'awaiting_preferences', stage: 'awaiting_preferences', criteria: fields,
+        normalizedCriteria: fields, originalMessage: options.originalMessage,
+        results: [], resultBatches: [], nextOffset: 0, updatedAt: '2026-11-21T00:01:00.000Z' };
+    });
+    llmDecideMock.mockResolvedValue({ intent: 'itinerary_plan', parameters: {}, missingFields: [],
+      taskTransition: 'continue', suggestedAction: 'none', confidence: 0.98,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'itinerary_plan',
+        source: null, target: { workflow: 'itinerary', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: {} },
+      responseText: 'I can help plan an itinerary. What dates are you considering?',
+      followUpQuestion: { text: 'What dates are you considering?', expectedAnswerType: 'date' } });
+
+    const result = await processNormalizedInboundMessage(buildTextMessage('I want to plan an itinerary.'),
+      'corr-itinerary-empty-draft');
+
+    expect(result.reply).toContain('What dates are you considering?');
+    expect(saveItineraryAwaitingPreferencesMock).toHaveBeenCalledOnce();
+    expect(itinerary).toMatchObject({ id: 'itinerary-explore-draft', revision: 1,
+      lifecycleStatus: 'active', criteria: {} });
+    expect(planItineraryMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not create an itinerary draft when the semantic proposal lacks a CORE lifecycle operation', async () => {
+    llmDecideMock.mockResolvedValue({ intent: 'itinerary_plan', parameters: {}, missingFields: [],
+      taskTransition: 'continue', suggestedAction: 'none', confidence: 0.98,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'I can help plan an itinerary. What dates are you considering?' });
+
+    const result = await processNormalizedInboundMessage(buildTextMessage('I want to plan an itinerary.'),
+      'corr-itinerary-unauthorized-empty-draft');
+
+    expect(result.reply).toContain('What dates are you considering?');
+    expect(saveItineraryAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(saveItineraryFormSentMock).not.toHaveBeenCalled();
+    expect(planItineraryMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+  });
+
+  it('continues an authorized itinerary draft through canonical criteria persistence', async () => {
+    const itinerary: any = { id: 'itinerary-continuation', revision: 1, lifecycleStatus: 'active',
+      state: 'awaiting_preferences', stage: 'awaiting_preferences', criteria: { destination: 'Sri Lanka' },
+      updatedAt: '2026-11-21T00:00:00.000Z' };
+    getItinerarySessionMock.mockResolvedValue(itinerary);
+    getAuthoritativeItineraryMock.mockResolvedValue(itinerary);
+    applyItineraryCriteriaPatchMock.mockImplementation(async (_userId: string, expectedRevision: number,
+      fields: Record<string, unknown>) => {
+      Object.assign(itinerary, { revision: expectedRevision + 1, criteria: { ...itinerary.criteria, ...fields } });
+      return { status: 'durable' };
+    });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'itinerary_plan',
+      parameters: { arrivalDate: '2026-12-06', departureDate: '2026-12-08' }, missingFields: [],
+      taskTransition: 'continue', suggestedAction: 'none', confidence: 0.97,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'itinerary_plan',
+        source: { workflow: 'itinerary', id: 'itinerary-continuation', expectedRevision: 1, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'itinerary', id: 'itinerary-continuation', expectedRevision: 1, expectedLifecycleStatus: 'active' },
+        criteria: { destination: 'Sri Lanka', arrivalDate: '2026-12-06', departureDate: '2026-12-08' } },
+      responseText: 'I have added 6 to 8 December to the itinerary plan. What interests should I include?' });
+
+    const result = await processNormalizedInboundMessage(buildTextMessage('Plan it for 6 to 8 December'),
+      'corr-itinerary-continuation');
+
+    // The committed answer may advance to the next missing itinerary detail;
+    // the dates themselves are verified in the authoritative persisted state.
+    expect(result.reply).toContain('arrival time');
+    expect(applyItineraryCriteriaPatchMock).toHaveBeenCalledWith('whatsapp:+15550009999', 1,
+      expect.objectContaining({ arrivalDate: '2026-12-06', departureDate: '2026-12-08' }));
+    expect(itinerary).toMatchObject({ revision: 2, lifecycleStatus: 'active', state: 'awaiting_preferences',
+      criteria: { destination: 'Sri Lanka', arrivalDate: '2026-12-06', departureDate: '2026-12-08' } });
+    expect(planItineraryMock).not.toHaveBeenCalled();
+    expect(saveItineraryFormSentMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['Colombo', 'Ella', 'Galle'])(
+    'reconciles %s with the persisted activities question through canonical ingress without a search',
+    async (place) => {
+      process.env.LEGACY_CONVERSATION_ROUTING_FALLBACK = 'false';
+      continuationLoadMock.mockResolvedValue(pendingContinuation('excursion',
+        'Which area would you like to explore?', 'location'));
+      llmDecideMock.mockResolvedValue({ intent: 'excursion_search', parameters: { destination: place },
+        missingFields: [], taskTransition: 'continue', suggestedAction: 'none', confidence: 0.95,
+        proposedAction: { name: 'none', arguments: {} },
+        responseText: `${place} is a good place to explore. What kind of activities do you enjoy?`,
+        structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'excursion_search',
+          source: null, target: { workflow: 'excursion', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+          criteria: { destination: place } } });
+      const result = await processNormalizedInboundMessage(buildTextMessage(place), `corr-pending-${place}`);
+      expect(result.reply).toContain(place);
+      expect(result.reply).not.toContain('How can I help with your trip?');
+      expect(saveExcursionAwaitingPreferencesMock).toHaveBeenCalledWith(
+        expect.any(String), expect.objectContaining({ destination: place }), expect.any(Object));
+      expect(handleExcursionBrowseSearchMock).not.toHaveBeenCalled();
+      expect(saveExcursionSearchingMock).not.toHaveBeenCalled();
+    }
+  );
+
   it('runs a validated hotel switch through canonical ingress and returns a draft response without a search', async () => {
     let hotel: any = { id: 'hotel-switch-source', revision: 3,
       lifecycleStatus: 'active', state: 'awaiting_preferences', stage: 'awaiting_preferences',
@@ -673,6 +952,10 @@ describe('webhook hotel search flow', () => {
     llmDecideMock.mockResolvedValue({ intent: 'restaurant_search', parameters: { location: 'Colombo' },
       missingFields: [], taskTransition: 'switch', suggestedAction: 'none', confidence: 0.95,
       proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'restaurant_search',
+        source: { workflow: 'hotel', id: 'hotel-switch-source', expectedRevision: 3, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'restaurant', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: { location: 'Colombo' } },
       responseText: 'I can help with restaurants in Colombo. What cuisine would you enjoy?' });
 
     const result = await processNormalizedInboundMessage(
@@ -684,6 +967,51 @@ describe('webhook hotel search flow', () => {
     expect(restaurant).toMatchObject({ lifecycleStatus: 'active', criteria: { location: 'Colombo' } });
     expect(handleBrowseSearchMock).not.toHaveBeenCalled();
     expect(handleRestaurantBrowseSearchMock).not.toHaveBeenCalled();
+  });
+
+  it('switches to a honeymoon hotel draft and asks for its missing location without borrowing the restaurant location', async () => {
+    let restaurant: any = { id: 'restaurant-honeymoon-source', revision: 6,
+      lifecycleStatus: 'active', state: 'showing_results', stage: 'results',
+      criteria: { location: 'Colombo', additionalPreferences: 'hoppers' },
+      normalizedCriteria: { location: 'Colombo', additionalPreferences: 'hoppers' },
+      results: [], resultBatches: [], nextOffset: 0, updatedAt: '2026-11-21T00:00:00.000Z' };
+    let hotel: any = null;
+    getRestaurantSearchSessionMock.mockImplementation(async () => restaurant);
+    getHotelSearchSessionMock.mockImplementation(async () => hotel);
+    pauseRestaurantSearchSessionMock.mockImplementation(async () => {
+      restaurant = { ...restaurant, lifecycleStatus: 'paused', revision: restaurant.revision + 1 };
+    });
+    saveAwaitingPreferencesMock.mockImplementation(async (userId: string, criteria: Record<string, unknown>) => {
+      hotel = { id: 'hotel-honeymoon-target', userId, lifecycleStatus: 'active', revision: 1,
+        state: 'awaiting_extra_preferences', stage: 'awaiting_preferences', criteria,
+        normalizedCriteria: criteria, results: [], resultBatches: [], nextOffset: 0,
+        updatedAt: '2026-11-21T00:01:00.000Z' };
+    });
+    llmDecideMock.mockResolvedValue({ intent: 'hotel_search', parameters: {
+      specialOccasion: 'honeymoon', additionalPreferences: 'romantic',
+    }, missingFields: ['location', 'checkinDate', 'checkoutDate', 'guests'], taskTransition: 'switch',
+    suggestedAction: 'ask_missing', confidence: 0.99, recommendedSchema: 'search_hotels',
+    proposedAction: { name: 'none', arguments: {} },
+    structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'hotel_search',
+      source: { workflow: 'restaurant', id: 'restaurant-honeymoon-source', expectedRevision: 6,
+        expectedLifecycleStatus: 'active' },
+      target: { workflow: 'hotel', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+      criteria: { specialOccasion: 'honeymoon', additionalPreferences: 'romantic' } },
+    responseText: 'Would you like me to show you a few options?' });
+
+    const result = await processNormalizedInboundMessage(
+      buildTextMessage('I need to book some place romantic for my honeymoon.'), 'corr-canonical-honeymoon-hotel-switch'
+    );
+
+    expect(result.reply).toContain('town or area');
+    expect(restaurant).toMatchObject({ lifecycleStatus: 'paused', revision: 7,
+      criteria: { location: 'Colombo', additionalPreferences: 'hoppers' } });
+    expect(hotel).toMatchObject({ lifecycleStatus: 'active', criteria: {
+      specialOccasion: 'honeymoon', additionalPreferences: 'romantic',
+    } });
+    expect(hotel.criteria).not.toHaveProperty('location');
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+    expect(saveSearchingMock).not.toHaveBeenCalled();
   });
 
   it('runs a validated hotel to excursion switch through canonical ingress with an excursion response and no search', async () => {
@@ -704,6 +1032,10 @@ describe('webhook hotel search flow', () => {
     llmDecideMock.mockResolvedValue({ intent: 'excursion_search', parameters: { destination: 'Galle' },
       missingFields: [], taskTransition: 'switch', suggestedAction: 'none', confidence: 0.95,
       proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'excursion_search',
+        source: { workflow: 'hotel', id: 'hotel-excursion-source', expectedRevision: 3, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'excursion', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: { destination: 'Galle' } },
       responseText: 'I can help with activities in Galle. What kind of experience would you enjoy?' });
 
     const result = await processNormalizedInboundMessage(
@@ -715,6 +1047,43 @@ describe('webhook hotel search flow', () => {
     expect(excursion).toMatchObject({ lifecycleStatus: 'active', criteria: { destination: 'Galle' } });
     expect(handleBrowseSearchMock).not.toHaveBeenCalled();
     expect(handleExcursionBrowseSearchMock).not.toHaveBeenCalled();
+  });
+
+  it('switches an active excursion to a new airport ride through canonical CORE without starting a provider search', async () => {
+    let excursion: any = { id: 'excursion-to-transport-source', revision: 5,
+      lifecycleStatus: 'active', state: 'awaiting_preferences', stage: 'awaiting_preferences',
+      criteria: { destination: 'Ella' }, normalizedCriteria: { destination: 'Ella' },
+      results: [], resultBatches: [], nextOffset: 0, updatedAt: '2026-11-21T00:00:00.000Z' };
+    let logistics: any = null;
+    getExcursionSearchSessionMock.mockImplementation(async () => excursion);
+    getLogisticsSearchSessionMock.mockImplementation(async () => logistics);
+    pauseExcursionSearchSessionMock.mockImplementation(async () => {
+      excursion = { ...excursion, lifecycleStatus: 'paused', revision: 6 };
+    });
+    saveLogisticsAwaitingPreferencesMock.mockImplementation(async (_userId: string, criteria: any) => {
+      logistics = { id: 'airport-ride-target', revision: 1, lifecycleStatus: 'active',
+        stage: 'awaiting_preferences', state: 'awaiting_preferences', criteria,
+        normalizedCriteria: criteria, results: [], resultBatches: [], nextOffset: 0,
+        updatedAt: '2026-11-21T00:01:00.000Z' };
+    });
+    llmDecideMock.mockResolvedValue({ intent: 'logistics_request', parameters: { destination: 'airport' },
+      missingFields: ['pickupLocation', 'pickupDate', 'passengers'], taskTransition: 'switch',
+      suggestedAction: 'ask_missing', confidence: 0.96, proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'logistics_request',
+        source: { workflow: 'excursion', id: 'excursion-to-transport-source', expectedRevision: 5,
+          expectedLifecycleStatus: 'active' },
+        target: { workflow: 'logistics', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: { destination: 'airport' } },
+      responseText: 'I can help arrange an airport ride. Where should the driver pick you up?' });
+
+    const result = await processNormalizedInboundMessage(buildTextMessage('I want a ride to the airport'),
+      'corr-excursion-to-airport-ride');
+
+    expect(result.reply).toContain('airport ride');
+    expect(excursion).toMatchObject({ lifecycleStatus: 'paused', revision: 6 });
+    expect(logistics).toMatchObject({ lifecycleStatus: 'active', criteria: { destination: 'airport' } });
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
+    expect(saveLogisticsSearchingMock).not.toHaveBeenCalled();
   });
 
   it('rejects a late hotel result at the outbound boundary after a canonical restaurant switch', async () => {
@@ -749,6 +1118,10 @@ describe('webhook hotel search flow', () => {
     llmDecideMock.mockResolvedValueOnce({ intent: 'restaurant_search', parameters: { location: 'Colombo' },
       missingFields: [], taskTransition: 'switch', suggestedAction: 'none', confidence: 0.95,
       proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'restaurant_search',
+        source: { workflow: 'hotel', id: 'hotel-stale-source', expectedRevision: 5, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'restaurant', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: { location: 'Colombo' } },
       responseText: 'I can help with restaurants in Colombo. What cuisine would you enjoy?' });
     const switched = await processNormalizedInboundMessage(buildTextMessage('Let’s look at restaurants in Colombo instead.'),
       'corr-canonical-stale-hotel-switch');
@@ -770,6 +1143,12 @@ describe('webhook hotel search flow', () => {
       criteria: { cuisine: 'Seafood' }, normalizedCriteria: { cuisine: 'Seafood' },
       results: [], resultBatches: [], nextOffset: 0, updatedAt: '2026-11-21T00:00:00.000Z' };
     getRestaurantSearchSessionMock.mockResolvedValue(restaurant);
+    applyRestaurantCriteriaPatchMock.mockImplementation(async (_userId, expectedRevision, fields) => {
+      Object.assign(restaurant, { revision: expectedRevision + 1,
+        criteria: { ...restaurant.criteria, ...fields },
+        normalizedCriteria: { ...restaurant.normalizedCriteria, ...fields } });
+      return { status: 'durable' };
+    });
     continuationLoadMock.mockResolvedValue(pendingContinuation('restaurant', 'Which town or area would you prefer for dining?', 'location'));
     llmDecideMock.mockResolvedValue({ intent: 'restaurant_search', parameters: { location: 'Colombo' },
       fieldUpdates: { location: 'Colombo' }, missingFields: [], taskTransition: 'continue',
@@ -778,8 +1157,8 @@ describe('webhook hotel search flow', () => {
 
     const result = await processNormalizedInboundMessage(buildTextMessage('Colombo'), 'corr-canonical-restaurant-location');
 
-    expect(result.reply).toContain('Colombo is noted');
     expect(applyRestaurantCriteriaPatchMock).toHaveBeenCalled();
+    expect(result.reply).toContain('Colombo is noted');
     expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
     expect(handleRestaurantBrowseSearchMock).not.toHaveBeenCalled();
   });
@@ -791,7 +1170,7 @@ describe('webhook hotel search flow', () => {
       recommendedSchema: 'search_hotels',
       proposedAction: { name: 'open_form', arguments: { schemaId: 'search_hotels' } },
       responseText: 'Please complete the hotel form.' });
-    const reply = await processInboundMessage(buildTextMessage('I am coming to Sri Lanka with my wife'),
+    const reply = await processCanonicalReply(buildTextMessage('I am coming to Sri Lanka with my wife'),
       'corr-arrival-no-form');
     expect(reply).toContain('glad to help you plan your trip');
     expect(reply).not.toContain('/forms/');
@@ -801,14 +1180,14 @@ describe('webhook hotel search flow', () => {
 
   it('searches hotels from a town alone without collecting dates or opening a form', async () => {
     twilioOutboundConfiguredMock.mockReturnValue(false);
-    llmDecideMock.mockResolvedValue({ intent: 'search_hotels',
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'search_hotels',
       parameters: { location: 'Galle' }, missingFields: [],
       suggestedAction: 'execute_tool', confidence: 0.95,
       proposedAction: { name: 'search', arguments: { schemaId: 'search_hotels' } } });
     handleBrowseSearchMock.mockResolvedValue({ status: 'browse_results',
       criteria: { location: 'Galle' }, reply: 'Here are stays in Galle.',
       browseResponse: { results: [{ name: 'Galle Beach Stay' }] } });
-    const reply = await processInboundMessage(buildTextMessage('Show me hotels in Galle'),
+    const reply = await processCanonicalReply(buildTextMessage('Show me hotels in Galle'),
       'corr-location-only-search');
     expect(reply).toContain('stays in Galle');
     expect(handleBrowseSearchMock).toHaveBeenCalledWith(
@@ -826,7 +1205,8 @@ describe('webhook hotel search flow', () => {
     const event = createWebsiteConversationEvent({ sourceEventId: 'website-hotel-search-1',
       correlationId: 'corr-website-hotel-search', userId: message.from, channel: 'website_ui',
       eventType: 'text', payload: { content: message.content } });
-    const reply = await processInboundMessage(message, 'corr-website-hotel-search', { event });
+    const result = await processCanonicalInboundMessage(message, event);
+    const reply = result.reply;
     expect(reply).toContain('Here are stays in Galle');
     expect(sendWhatsAppMessagesMock).not.toHaveBeenCalled();
     expect(sendWhatsAppReplyMock).not.toHaveBeenCalled();
@@ -834,12 +1214,12 @@ describe('webhook hotel search flow', () => {
   });
 
   it('answers a Kandy discovery question without a booking form or provider search', async () => {
-    llmDecideMock.mockResolvedValue({ intent: 'general_inquiry',
-      parameters: {}, missingFields: [],
-      suggestedAction: 'clarify', confidence: 0.95,
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry',
+      parameters: {}, missingFields: [], taskTransition: 'none',
+      suggestedAction: 'none', confidence: 0.95,
       proposedAction: { name: 'none', arguments: {} },
       responseText: 'Kandy has the lake, gardens and cultural sights. What interests you most?' });
-    const reply = await processInboundMessage(buildTextMessage('What can we do in Kandy?'), 'corr-kandy-regression');
+    const reply = await processCanonicalReply(buildTextMessage('What can we do in Kandy?'), 'corr-kandy-regression');
     expect(reply).toContain('Kandy has the lake');
     expect(reply).not.toContain('/forms/');
     expect(llmDecideMock).toHaveBeenCalledTimes(1);
@@ -857,11 +1237,12 @@ describe('webhook hotel search flow', () => {
   ])('keeps an interpreted %s question out of legacy form and keyword routing',
     async (flow, message) => {
       process.env.LEGACY_CONVERSATION_ROUTING_FALLBACK = 'false';
-      llmDecideMock.mockResolvedValue({ intent: 'general_inquiry', parameters: {},
-        missingFields: [], suggestedAction: 'clarify', confidence: 0.95,
+      llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+        missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.95,
+        proposedAction: { name: 'none', arguments: {} },
         responseText: `Here is a conversational answer about ${flow}.` });
 
-      const reply = await processInboundMessage(buildTextMessage(message), `corr-phase4-${flow}`);
+      const reply = await processCanonicalReply(buildTextMessage(message), `corr-phase4-${flow}`);
 
       expect(reply).toContain(`conversational answer about ${flow}`);
       expect(reply).not.toContain('/forms/');
@@ -876,21 +1257,34 @@ describe('webhook hotel search flow', () => {
 
   it('clarifies an uncertain service mention with the normal routing setting', async () => {
     process.env.LEGACY_CONVERSATION_ROUTING_FALLBACK = 'false';
-    const reply = await processInboundMessage(buildTextMessage('What hotels are around Galle?'), 'corr-hotel-unclear');
-    expect(reply).toContain('clarify');
+    llmDecideMock.mockResolvedValue({ intent: 'unknown', parameters: {}, missingFields: [],
+      suggestedAction: 'clarify', confidence: 0.4,
+      clarificationQuestion: 'Are you looking for general hotel ideas or would you like to search for a stay?',
+      responseText: 'Are you looking for general hotel ideas or would you like to search for a stay?' });
+    const reply = await processCanonicalReply(buildTextMessage('What hotels are around Galle?'), 'corr-hotel-unclear');
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
     expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+    expect(saveAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(reply).not.toContain('/forms/hotel/');
   });
 
   it('does not collect a field from an unrelated unclear question during active dining', async () => {
-    getRestaurantSearchSessionMock.mockResolvedValue({ userId: 'whatsapp:+15550009999',
+    getRestaurantSearchSessionMock.mockResolvedValue({ id: 'restaurant-weather-active', revision: 4,
+      lifecycleStatus: 'active', userId: 'whatsapp:+15550009999',
       state: 'awaiting_preferences', stage: 'awaiting_preferences',
       criteria: { location: 'Galle' }, updatedAt: '2026-10-29T08:00:00.000Z' });
-    const reply = await processInboundMessage(buildTextMessage('Will it rain this afternoon?'), 'corr-dining-weather-unclear');
-    expect(reply).toContain('clarify');
+    llmDecideMock.mockResolvedValue({ intent: 'general_inquiry', parameters: {}, missingFields: [],
+      taskTransition: 'none', proposedAction: { name: 'none', arguments: {} },
+      suggestedAction: 'none', confidence: 0.96,
+      responseText: 'I would need a current forecast source to confirm today’s rain. Your restaurant request remains unchanged.' });
+    const reply = await processCanonicalReply(buildTextMessage('Will it rain this afternoon?'), 'corr-dining-weather-unclear');
+    expect(reply).toContain('current forecast source');
     expect(saveRestaurantAwaitingPreferencesMock).not.toHaveBeenCalled();
     expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
     expect(reply).not.toContain('/forms/restaurant/');
+    expect(pauseRestaurantSearchSessionMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
   });
 
   it('runs a validated hotel provider search without collecting booking-only fields', async () => {
@@ -903,7 +1297,7 @@ describe('webhook hotel search flow', () => {
     handleBrowseSearchMock.mockResolvedValue({ status: 'browse_results',
       criteria: { location: 'Galle', checkinDate: '2026-12-01' },
       reply: 'Here are stays in Galle.', browseResponse: { results: [{ name: 'Galle Stay' }] } });
-    const reply = await processInboundMessage(buildTextMessage('Find stays in Galle for 1 December'), 'corr-hotel-search');
+    const reply = await processCanonicalReply(buildTextMessage('Find stays in Galle for 1 December'), 'corr-hotel-search');
     expect(reply).toContain('stays in Galle');
     expect(handleBrowseSearchMock).toHaveBeenCalledWith(
       expect.objectContaining({ location: 'Galle', checkinDate: '2026-12-01' }), expect.any(Object));
@@ -913,14 +1307,49 @@ describe('webhook hotel search flow', () => {
     expect(handleBrowseSearchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('opens the existing validated form for an explicit hotel service request', async () => {
+  it('runs an explicit Colombo hotel discovery request through canonical CORE processing', async () => {
+    twilioOutboundConfiguredMock.mockReturnValue(false);
+    const criteria = { location: 'Colombo', checkinDate: '2026-12-05',
+      additionalPreferences: 'beach view' };
+    llmDecideMock.mockResolvedValue({ intent: 'search_hotels', parameters: criteria,
+      missingFields: [], suggestedAction: 'execute_tool', confidence: 0.96,
+      taskTransition: 'continue', recommendedSchema: 'search_hotels',
+      proposedAction: { name: 'search', arguments: { schemaId: 'search_hotels' } },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'hotel_search',
+        source: null, target: { workflow: 'hotel', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria },
+      responseText: 'I’ll look for hotel discovery options in Colombo. Availability is not confirmed by this search.' });
+    handleBrowseSearchMock.mockResolvedValue({ status: 'browse_results', criteria,
+      reply: 'Here are hotel discovery options in Colombo. These listings do not confirm availability.' });
+
+    const reply = await processCanonicalReply(
+      buildTextMessage('I want to find a hotel in Colombo Beachview preferably for tomorrow night.'),
+      'corr-explicit-colombo-hotel-discovery');
+
+    expect(reply).toContain('hotel discovery options in Colombo');
+    expect(reply).toContain('do not confirm availability');
+    // Places discovery is location-scoped; it does not validate the requested
+    // night or confirm inventory. Those details must not be presented as live
+    // availability unless an inventory provider is separately authorized.
+    expect(handleBrowseSearchMock).toHaveBeenCalledWith({ location: 'Colombo' }, expect.any(Object));
+    expect(handleBrowseSearchMock).toHaveBeenCalledOnce();
+    expect(saveHotelFormSentMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+  });
+
+  it('collects missing hotel booking details through an authorized canonical draft', async () => {
     llmDecideMock.mockResolvedValue({ intent: 'search_hotels', parameters: { location: 'Galle' },
-      missingFields: [], suggestedAction: 'ask_missing', confidence: 0.95,
-      recommendedSchema: 'search_hotels',
-      proposedAction: { name: 'open_form', arguments: { schemaId: 'search_hotels' } } });
-    const reply = await processInboundMessage(buildTextMessage('Book a hotel in Galle'), 'corr-hotel-book');
-    expect(reply).toContain('/forms/hotel/');
-    expect(saveHotelFormSentMock).toHaveBeenCalled();
+      missingFields: ['checkin_date', 'checkout_date', 'guests'], suggestedAction: 'ask_missing', confidence: 0.95,
+      taskTransition: 'continue', proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'hotel_search',
+        source: null, target: { workflow: 'hotel', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: { location: 'Galle' } },
+      responseText: 'I can help arrange a hotel in Galle. What check-in and check-out dates should I use?',
+      followUpQuestion: { text: 'What check-in and check-out dates should I use?', expectedAnswerType: 'date' } });
+    const reply = await processCanonicalReply(buildTextMessage('Book a hotel in Galle'), 'corr-hotel-book');
+    expect(reply).toContain('check-in and check-out dates');
+    expect(saveAwaitingPreferencesMock).toHaveBeenCalledOnce();
+    expect(saveHotelFormSentMock).not.toHaveBeenCalled();
     expect(handleBrowseSearchMock).not.toHaveBeenCalled();
   });
 
@@ -929,10 +1358,12 @@ describe('webhook hotel search flow', () => {
       missingFields: [], suggestedAction: 'execute_tool', confidence: 0.95,
       recommendedSchema: 'search_restaurants',
       proposedAction: { name: 'search', arguments: { schemaId: 'search_restaurants' } } });
-    const reply = await processInboundMessage(buildTextMessage('Find hotels in Galle'), 'corr-schema-mismatch');
-    expect(reply).toContain('clarify');
+    const reply = await processCanonicalReply(buildTextMessage('Find hotels in Galle'), 'corr-schema-mismatch');
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
     expect(saveSearchingMock).not.toHaveBeenCalled();
+    expect(saveAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
   });
 
   it('does not let the retired hotel intake infer a workflow from an ungrounded short turn', async () => {
@@ -941,17 +1372,17 @@ describe('webhook hotel search flow', () => {
       missingFields: [], suggestedAction: 'execute_tool', confidence: 0.95,
       proposedAction: { name: 'search', arguments: { schemaId: 'search_hotels' } } });
 
-    const reply = await processInboundMessage(buildTextMessage('tomorrow'), 'corr-hotel-short-answer');
+    const reply = await processCanonicalReply(buildTextMessage('tomorrow'), 'corr-hotel-short-answer');
 
-    expect(reply).toContain('town or area');
     expect(reply).not.toContain('/forms/hotel/');
     expect(handleMessageMock).not.toHaveBeenCalled();
     expect(llmDecideMock).toHaveBeenCalledTimes(1);
     expect(saveAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
   });
 
   it.each(['ask_missing', 'execute_tool'] as const)(
-    'keeps missing-field collection conversational unless the LLM requests %s execution',
+    'routes incomplete hotel criteria through CORE when the LLM proposes %s',
     async (suggestedAction) => {
       llmDecideMock.mockResolvedValue({
         intent: 'search_hotels',
@@ -959,24 +1390,38 @@ describe('webhook hotel search flow', () => {
         missingFields: ['checkin_date', 'checkout_date'],
         suggestedAction,
         confidence: 0.92,
+        ...(suggestedAction === 'ask_missing' ? {
+          taskTransition: 'continue',
+          proposedAction: { name: 'none', arguments: {} },
+          structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'hotel_search',
+            source: null, target: { workflow: 'hotel', id: null, expectedRevision: null,
+              expectedLifecycleStatus: 'absent' }, criteria: { location: 'Galle' } },
+          responseText: 'What dates should I use for your Galle stay?',
+          followUpQuestion: { text: 'What dates should I use for your Galle stay?', expectedAnswerType: 'date' },
+        } : {
+          recommendedSchema: 'search_hotels',
+          proposedAction: { name: 'search', arguments: { schemaId: 'search_hotels' } },
+        }),
       });
 
-      const reply = await processInboundMessage(
+      const reply = await processCanonicalReply(
         buildTextMessage('Find somewhere comfortable to sleep in Galle'),
         `corr-hotel-llm-${suggestedAction}`
       );
 
-      expect(reply).not.toContain('check-in date');
       expect(reply).not.toContain('/forms/hotel/');
       expect(handleCompletedIntakeMock).not.toHaveBeenCalled();
       if (suggestedAction === 'ask_missing') {
+        expect(reply).toContain('dates');
         expect(saveSearchingMock).not.toHaveBeenCalled();
         expect(handleBrowseSearchMock).not.toHaveBeenCalled();
         expect(saveAwaitingPreferencesMock).toHaveBeenCalledWith(
           'whatsapp:+15550009999', expect.objectContaining({ location: 'Galle' }), expect.any(Object));
       } else {
+        expect(reply).toContain('stays around Galle');
         expect(saveSearchingMock).toHaveBeenCalledWith(
           'whatsapp:+15550009999', expect.objectContaining({ location: 'Galle' }));
+        expect(handleBrowseSearchMock).toHaveBeenCalledOnce();
       }
       expect(saveHotelFormSentMock).not.toHaveBeenCalled();
     }
@@ -985,8 +1430,11 @@ describe('webhook hotel search flow', () => {
   it('returns a profile link before invoking hotel orchestration for a new user', async () => {
     process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
     profileGateCheckMock.mockResolvedValue({ complete: false });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'hotel_search', parameters: {},
+      missingFields: ['location'], taskTransition: 'none', suggestedAction: 'clarify', confidence: 0.95,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Which area are you considering for a stay?' });
 
-    const reply = await processInboundMessage(buildTextMessage('Find a hotel'), 'corr-webhook-2');
+    const reply = await processCanonicalReply(buildTextMessage('Find a hotel'), 'corr-webhook-2');
 
     expect(reply).toContain('please complete this quick profile');
     expect(reply).toContain('https://forms.yana.example/forms/profile/');
@@ -1005,7 +1453,11 @@ describe('webhook hotel search flow', () => {
 
   it('keeps an activity request behind the profile gate without creating a hotel workflow', async () => {
     profileGateCheckMock.mockResolvedValue({ complete: false });
-    const reply = await processInboundMessage(buildTextMessage('Find activities in Kandy'),
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'excursion_search',
+      parameters: { destination: 'Kandy' }, missingFields: [], taskTransition: 'none',
+      suggestedAction: 'ask_missing', confidence: 0.96, proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Which kinds of activities do you prefer in Kandy?' });
+    const reply = await processCanonicalReply(buildTextMessage('Find activities in Kandy'),
       'corr-pre-profile-activity');
     expect(reply).toContain('/forms/profile/');
     expect(saveProfileGateRequestMock).toHaveBeenCalledWith(expect.objectContaining({
@@ -1117,13 +1569,17 @@ describe('webhook hotel search flow', () => {
       results: [],
       nextOffset: 0,
     });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'hotel_search', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'open_form', arguments: { schemaId: 'search_hotels' } },
+      responseText: 'I can resend the existing hotel form.' });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage("i dont have it re send it please"),
       'corr-webhook-resend-hotel-form'
     );
 
-    expect(reply).toContain('fresh hotel form link');
+    expect(reply).toContain("I've sent a fresh hotel form link for you.");
     expect(reply).toContain('https://forms.yana.example/forms/hotel/');
     expect(saveHotelFormSentMock).toHaveBeenCalledWith(
       'whatsapp:+15550009999',
@@ -1134,7 +1590,6 @@ describe('webhook hotel search flow', () => {
   });
 
   it('does not resend an old hotel form for a new discovery request', async () => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
     getHotelSearchSessionMock.mockResolvedValue({
       userId: 'whatsapp:+15550009999',
       state: 'hotel_form_sent',
@@ -1143,8 +1598,12 @@ describe('webhook hotel search flow', () => {
       results: [],
       nextOffset: 0,
     });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry',
+      parameters: { destination: 'Kandy' }, missingFields: [], taskTransition: 'none',
+      suggestedAction: 'none', confidence: 0.96, proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Kandy has several kinds of places to stay. Would you like general recommendations or to start a new search?' });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('i want to find a hotel in kandy'),
       'corr-webhook-repeat-hotel-form'
     );
@@ -1154,9 +1613,12 @@ describe('webhook hotel search flow', () => {
   });
 
   it('does not open a booking form for a new natural hotel search', async () => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry',
+      parameters: { destination: 'Colombo', date: 'tomorrow' }, missingFields: [], taskTransition: 'none',
+      suggestedAction: 'none', confidence: 0.96, proposedAction: { name: 'none', arguments: {} },
+      responseText: 'I can discuss hotel options in Colombo. Would you like recommendations or to search for a stay?' });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('i want to find a hotel in colombo tomorrow'),
       'corr-hotel-missing-details-form'
     );
@@ -1171,25 +1633,35 @@ describe('webhook hotel search flow', () => {
     'Can you compare airfare to Sri Lanka?',
     'I want to book airline tickets.',
   ])('honestly declines unsupported flight search and booking: %s', async (message) => {
-    const reply = await processInboundMessage(buildTextMessage(message), 'corr-flight-unsupported');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Flight search and booking are not available through Yana yet. Please check with an airline or a trusted flight-booking platform.' });
+    const reply = await processCanonicalReply(buildTextMessage(message), `corr-flight-unsupported-${message.length}`);
 
     expect(reply).toContain('Flight search and booking are not available through Yana yet.');
     expect(reply).toContain('airline or a trusted flight-booking platform');
     expect(reply).not.toMatch(/confirmed|live availability|handoff/i);
     expect(handleMessageMock).not.toHaveBeenCalled();
-    expect(llmDecideMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(saveAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(saveLogisticsAwaitingPreferencesMock).not.toHaveBeenCalled();
   });
 
   it('declines flight search without collecting a profile for an unavailable service', async () => {
     profileGateCheckMock.mockResolvedValue({ complete: false });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Flight search is not available through Yana yet.' });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('Find me a flight to Colombo'),
       'corr-flight-no-profile'
     );
 
-    expect(reply).toContain('Flight search and booking are not available through Yana yet.');
-    expect(profileGateCheckMock).not.toHaveBeenCalled();
+    expect(reply).toContain('Flight search is not available through Yana yet.');
+    expect(profileGateCheckMock).toHaveBeenCalled();
     expect(saveProfileGateRequestMock).not.toHaveBeenCalled();
   });
 
@@ -1203,31 +1675,42 @@ describe('webhook hotel search flow', () => {
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
 
-    const reply = await processInboundMessage(
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Flight search and booking are not available through Yana yet.' });
+    const reply = await processCanonicalReply(
       buildTextMessage('Instead, find me a flight to Colombo'),
       'corr-flight-active-session'
     );
 
     expect(reply).toContain('Flight search and booking are not available through Yana yet.');
     expect(buildBrowseResultsPageReplyMock).not.toHaveBeenCalled();
-    expect(llmDecideMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(pauseHotelSearchSessionMock).not.toHaveBeenCalled();
   });
 
   it.each([
     'I need an airport pickup for my flight UL101',
     'Book an airport transfer for flight UL101',
-  ])('keeps flight details in an airport-transfer request on the logistics path: %s', async (message) => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
+  ])('keeps flight details in an authorized airport-transfer draft: %s', async (message) => {
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'logistics_request',
+      parameters: { flightNumber: 'UL101' }, missingFields: ['pickupLocation', 'destination', 'pickupDate'],
+      taskTransition: 'continue', suggestedAction: 'ask_missing', confidence: 0.97,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'logistics_request',
+        source: null, target: { workflow: 'logistics', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: { flightNumber: 'UL101' } },
+      responseText: 'I can help arrange an airport transfer around flight UL101. Where should pickup and drop-off be?',
+      followUpQuestion: { text: 'Where should pickup and drop-off be?', expectedAnswerType: 'location' } });
 
-    const reply = await processInboundMessage(buildTextMessage(message), 'corr-flight-number-transfer');
+    const reply = await processCanonicalReply(buildTextMessage(message), `corr-flight-number-transfer-${message.length}`);
 
-    expect(reply).toContain('quick transport request form');
-    expect(reply).toContain('https://forms.yana.example/forms/logistics/');
-    expect(saveTransportFormSentMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      message,
-      expect.objectContaining({ preferredName: 'Sam' })
-    );
+    expect(reply).toContain('flight UL101');
+    expect(saveLogisticsAwaitingPreferencesMock).toHaveBeenCalledWith('whatsapp:+15550009999',
+      expect.objectContaining({ flightNumber: 'UL101' }), expect.any(Object));
+    expect(saveTransportFormSentMock).not.toHaveBeenCalled();
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1237,22 +1720,22 @@ describe('webhook hotel search flow', () => {
     'I want a romantic place.',
     'Find vegetarian food.',
     'i want to find a restuarent near me',
-  ])('asks for the area before showing restaurant discovery suggestions: %s', async (message) => {
-    handleMessageMock.mockResolvedValue({ handled: false });
-    const reply = await processInboundMessage(buildTextMessage(message), 'corr-restaurant-intent');
+  ])('keeps open restaurant discovery in Explore and asks a contextual area question: %s', async (message) => {
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Which town or area would you like recommendations for?',
+      followUpQuestion: { text: 'Which town or area would you like recommendations for?', expectedAnswerType: 'destination' } });
+    const reply = await processCanonicalReply(buildTextMessage(message), `corr-restaurant-intent-${message.length}`);
 
-    expect(reply).toContain('Which town or area should I search?');
+    expect(reply).toContain('Which town or area would you like recommendations for?');
     expect(saveRestaurantFormSentMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
-    expect(saveRestaurantAwaitingPreferencesMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      {},
-      { originalMessage: message }
-    );
+    expect(saveRestaurantAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
   });
 
   it('continues Restaurant → Mirissa → show options without a welcome loop or booking form', async () => {
-    handleMessageMock.mockResolvedValue({ handled: false });
     let saved: any = null;
     getRestaurantSearchSessionMock.mockImplementation(async () => saved);
     saveRestaurantAwaitingPreferencesMock.mockImplementation(async (_userId, criteria, options) => {
@@ -1273,12 +1756,31 @@ describe('webhook hotel search flow', () => {
       return { status: 'durable' };
     });
 
-    const first = await processInboundMessage(buildTextMessage('Restaurant'), 'corr-restaurant-first');
-    expect(first).toContain('Which town or area');
+    llmDecideMock.mockResolvedValueOnce({ contractVersion: '2.0', intent: 'restaurant_search', parameters: {},
+      missingFields: ['location'], taskTransition: 'continue', suggestedAction: 'ask_missing', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'restaurant_search',
+        source: null, target: { workflow: 'restaurant', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: {} },
+      responseText: 'Which town or area would you like to explore for dining?',
+      followUpQuestion: { text: 'Which town or area would you like to explore for dining?', expectedAnswerType: 'destination' } });
+    const first = await processCanonicalReply(buildTextMessage('Restaurant'), 'corr-restaurant-first');
+    expect(first).toContain('town or area');
     recentTurnsMock.mockResolvedValue([
       { role: 'user', content: 'Restaurant' }, { role: 'assistant', content: first },
     ]);
-    const second = await processInboundMessage(buildTextMessage('Mirissa'), 'corr-restaurant-second');
+    continuationLoadMock.mockResolvedValue(pendingContinuation('restaurant',
+      'Which town or area would you like to explore for dining?', 'destination'));
+    llmDecideMock.mockResolvedValueOnce({ contractVersion: '2.0', intent: 'restaurant_search',
+      parameters: { location: 'Mirissa' }, fieldUpdates: { location: 'Mirissa' }, missingFields: [],
+      taskTransition: 'continue', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'restaurant_search',
+        source: { workflow: 'restaurant', id: 'restaurant-journey', expectedRevision: 1, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'restaurant', id: 'restaurant-journey', expectedRevision: 1, expectedLifecycleStatus: 'active' },
+        criteria: { location: 'Mirissa' } },
+      responseText: 'Mirissa is noted. What kind of dining would you like to explore?' });
+    const second = await processCanonicalReply(buildTextMessage('Mirissa'), 'corr-restaurant-second');
     expect(second).toContain('Mirissa');
     expect(second).not.toMatch(/how can i help|\/forms\/restaurant\//i);
     expect(saved.criteria.location).toBe('Mirissa');
@@ -1290,20 +1792,27 @@ describe('webhook hotel search flow', () => {
       { role: 'user', content: 'Restaurant' }, { role: 'assistant', content: first },
       { role: 'user', content: 'Mirissa' }, { role: 'assistant', content: second },
     ]);
-    const third = await processInboundMessage(buildTextMessage('show options'), 'corr-restaurant-third');
-    expect(third).toContain('searching the best restaurant matches');
+    llmDecideMock.mockResolvedValueOnce({ contractVersion: '2.0', intent: 'restaurant_search',
+      parameters: { location: 'Mirissa' }, missingFields: [], taskTransition: 'continue',
+      suggestedAction: 'execute_tool', confidence: 0.98, recommendedSchema: 'search_restaurants',
+      proposedAction: { name: 'search', arguments: { schemaId: 'search_restaurants' } },
+      responseText: 'I will look for restaurant discovery options in Mirissa.' });
+    const third = await processCanonicalReply(buildTextMessage('show options'), 'corr-restaurant-third');
+    expect(third).toContain('look for places to eat around Mirissa');
+    expect(third).toContain('discovery listings');
     expect(saveRestaurantSearchingMock).toHaveBeenCalledWith('whatsapp:+15550009999',
       expect.objectContaining({ location: 'Mirissa' }));
     expect(saveRestaurantFormSentMock).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['resturants', 'collombo', 'Colombo'],
+    ['resturants', 'Colombo', 'Colombo'],
     ['I am hungry', 'Moratuwa', 'Moratuwa'],
   ])('keeps restaurant discovery conversational for %s followed by %s', async (originalMessage, locationReply, expectedLocation) => {
     continuationLoadMock.mockResolvedValue(pendingContinuation('restaurant',
       'Which town or area should I search for dining?', 'location'));
-    getRestaurantSearchSessionMock.mockResolvedValue({
+    const restaurant = {
+      id: 'restaurant-location-test', revision: 0, lifecycleStatus: 'active',
       userId: 'whatsapp:+15550009999',
       whatsappUserId: 'whatsapp:+15550009999',
       originalMessage,
@@ -1316,17 +1825,31 @@ describe('webhook hotel search flow', () => {
       latestDisplayedBatchIndex: -1,
       nextOffset: 0,
       updatedAt: '2026-10-14T17:50:00.000Z',
+    };
+    getRestaurantSearchSessionMock.mockResolvedValue(restaurant);
+    applyRestaurantCriteriaPatchMock.mockImplementation(async (_userId, expectedRevision, fields) => {
+      Object.assign(restaurant, { revision: expectedRevision + 1,
+        criteria: { ...restaurant.criteria, ...fields }, normalizedCriteria: { ...restaurant.normalizedCriteria, ...fields } });
+      return { status: 'durable' };
     });
-
-    const reply = await processWithContinuation(buildTextMessage(locationReply), 'corr-restaurant-location');
+    llmDecideMock.mockResolvedValue({ intent: 'restaurant_search', parameters: { location: expectedLocation },
+      fieldUpdates: { location: expectedLocation }, missingFields: [], taskTransition: 'continue',
+      suggestedAction: 'none', confidence: 0.96, proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'restaurant_search',
+        source: { workflow: 'restaurant', id: 'restaurant-location-test', expectedRevision: 0, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'restaurant', id: 'restaurant-location-test', expectedRevision: 0, expectedLifecycleStatus: 'active' },
+        criteria: { location: expectedLocation } },
+      responseText: `${expectedLocation} is noted. What dining atmosphere would you prefer?` });
+    const reply = await processCanonicalReply(buildTextMessage(locationReply), 'corr-restaurant-location');
 
     expect(reply).toContain(locationReply.replace(/^./, (letter) => letter.toUpperCase()));
     expect(reply).not.toContain('/forms/restaurant/');
     expect(applyRestaurantCriteriaPatchMock).toHaveBeenCalledWith(
       'whatsapp:+15550009999',
       0,
-      expect.objectContaining({ location: locationReply.replace(/^./, (letter) => letter.toUpperCase()) })
+      expect.objectContaining({ location: expectedLocation })
     );
+    expect(restaurant).toMatchObject({ revision: 1, criteria: { location: expectedLocation } });
     expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
     expect(llmDecideMock).toHaveBeenCalledTimes(1);
   });
@@ -1334,7 +1857,8 @@ describe('webhook hotel search flow', () => {
   it('continues a restored restaurant conversation without requiring a form', async () => {
     continuationLoadMock.mockResolvedValue(pendingContinuation('restaurant',
       'Which town or area should I search for dining?', 'location'));
-    getRestaurantSearchSessionMock.mockResolvedValue({
+    const restaurant = {
+      id: 'restaurant-restored-test', revision: 0, lifecycleStatus: 'active',
       userId: 'whatsapp:+15550009999',
       whatsappUserId: 'whatsapp:+15550009999',
       criteria: {},
@@ -1346,9 +1870,24 @@ describe('webhook hotel search flow', () => {
       latestDisplayedBatchIndex: -1,
       nextOffset: 0,
       updatedAt: '2026-10-14T17:50:00.000Z',
+    };
+    getRestaurantSearchSessionMock.mockResolvedValue(restaurant);
+    applyRestaurantCriteriaPatchMock.mockImplementation(async (_userId, expectedRevision, fields) => {
+      Object.assign(restaurant, { revision: expectedRevision + 1,
+        criteria: { ...restaurant.criteria, ...fields },
+        normalizedCriteria: { ...restaurant.normalizedCriteria, ...fields } });
+      return { status: 'durable' };
     });
-
-    const reply = await processWithContinuation(buildTextMessage('Moratuwa'), 'corr-restaurant-legacy-location');
+    llmDecideMock.mockResolvedValue({ intent: 'restaurant_search', parameters: { location: 'Moratuwa' },
+      fieldUpdates: { location: 'Moratuwa' }, missingFields: [], taskTransition: 'continue',
+      suggestedAction: 'ask_missing', confidence: 0.95, proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'restaurant_search',
+        source: { workflow: 'restaurant', id: 'restaurant-restored-test', expectedRevision: 0, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'restaurant', id: 'restaurant-restored-test', expectedRevision: 0, expectedLifecycleStatus: 'active' },
+        criteria: { location: 'Moratuwa' } },
+      responseText: 'Moratuwa is noted. Would you like a casual or romantic place?' });
+    const result = await processNormalizedInboundMessage(buildTextMessage('Moratuwa'), 'corr-restaurant-canonical-location');
+    const reply = result.reply;
 
     expect(reply).toContain('Moratuwa');
     expect(reply).not.toContain('/forms/restaurant/');
@@ -1357,24 +1896,31 @@ describe('webhook hotel search flow', () => {
       0,
       expect.objectContaining({ location: 'Moratuwa' })
     );
+    expect(restaurant).toMatchObject({ revision: 1, criteria: { location: 'Moratuwa' } });
     expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
     expect(llmDecideMock).toHaveBeenCalledTimes(1);
   });
 
-  it('recognizes a misspelled one-day itinerary request before the LLM can invent an untracked follow-up', async () => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
+  it('uses the canonical proposal to create a one-day itinerary draft for a misspelled request', async () => {
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'itinerary_plan', parameters: {
+      }, destinationUpdate: { action: 'set', destinations: ['Colombo'] }, missingFields: ['arrivalDate', 'departureDate', 'adults'], taskTransition: 'continue',
+      suggestedAction: 'ask_missing', confidence: 0.97, proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'itinerary_plan',
+        source: null, target: { workflow: 'itinerary', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: {},
+        destinationUpdate: { action: 'set', destinations: ['Colombo'] } },
+      responseText: 'I can help plan a day in Colombo. What date should I use?',
+      followUpQuestion: { text: 'What date should I use?', expectedAnswerType: 'date' } });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('give an intenry for a day in colombo'),
       'corr-itinerary-typo'
     );
 
-    expect(reply).toContain('quick itinerary form');
-    expect(saveItineraryFormSentMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      'give an intenry for a day in colombo',
-      expect.objectContaining({ preferredName: 'Sam' })
-    );
+    expect(reply).toContain('What date should I use?');
+    expect(saveItineraryAwaitingPreferencesMock).toHaveBeenCalledWith(
+      'whatsapp:+15550009999', expect.objectContaining({}), expect.any(Object));
+    expect(saveItineraryFormSentMock).not.toHaveBeenCalled();
     expect(llmDecideMock).toHaveBeenCalledTimes(1);
   });
 
@@ -1386,6 +1932,12 @@ describe('webhook hotel search flow', () => {
       missingFields: ['diningDate', 'diningTime', 'guests'],
       suggestedAction: 'ask_missing',
       confidence: 0.93,
+      taskTransition: 'continue',
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'restaurant_search',
+        source: null,
+        target: { workflow: 'restaurant', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: { location: 'Galle', cuisine: 'seafood' } },
     });
     handleRestaurantBrowseSearchMock.mockResolvedValue({
       status: 'browse_results',
@@ -1397,10 +1949,11 @@ describe('webhook hotel search flow', () => {
       },
     });
 
-    const reply = await processInboundMessage(
+    const result = await processNormalizedInboundMessage(
       buildTextMessage('Can you recommend seafood restaurants in Galle?'),
       'corr-restaurant-explore'
     );
+    const reply = result.reply;
 
     expect(reply).not.toContain('places to eat around Galle');
     expect(reply).not.toContain('/forms/restaurant/');
@@ -1414,11 +1967,20 @@ describe('webhook hotel search flow', () => {
   it.each([
     ['Find a restaurant in Kandy', 'Kandy'],
     ['Recommend somewhere to eat in Galle', 'Galle'],
-    ['Where can we have lunch around Negombo?', 'Negombo'],
-    ['I need a place for dinner near Colombo', 'Colombo'],
+    ['Find lunch places around Negombo', 'Negombo'],
+    ['Find a dinner place near Colombo', 'Colombo'],
     ['Find Chinese food in Moratuwa', 'Moratuwa'],
   ])('collects restaurant discovery preferences in chat: %s', async (message, location) => {
     process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'restaurant_search',
+      parameters: { location }, missingFields: [], taskTransition: 'continue',
+      suggestedAction: 'ask_missing', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'restaurant_search',
+        source: null, target: { workflow: 'restaurant', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: { location } },
+      responseText: `I can look for restaurant options around ${location}. What dining style do you prefer?`,
+      followUpQuestion: { text: 'What dining style do you prefer?', expectedAnswerType: 'preference' } });
 
     const reply = await processInboundMessage(
       buildTextMessage(message),
@@ -1429,15 +1991,16 @@ describe('webhook hotel search flow', () => {
     expect(reply).not.toContain('/forms/restaurant/');
     expect(saveRestaurantAwaitingPreferencesMock).toHaveBeenCalledWith(
       'whatsapp:+15550009999',
-      expect.objectContaining({ location, originalRequest: message }),
+      expect.objectContaining({ location }),
       expect.objectContaining({ originalMessage: message })
     );
     expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
     expect(handleRestaurantBrowseSearchMock).not.toHaveBeenCalled();
   });
 
-  it('pauses an itinerary while a fresh restaurant exploration becomes active', async () => {
+  it('answers restaurant discovery without mutating an active itinerary', async () => {
     getItinerarySessionMock.mockResolvedValue({
+      id: 'itinerary-dining-question', revision: 2, lifecycleStatus: 'active',
       userId: 'whatsapp:+15550009999',
       criteria: {
         arrivalDate: '2026-07-12',
@@ -1457,13 +2020,18 @@ describe('webhook hotel search flow', () => {
     clearItinerarySessionMock.mockImplementation(async () => {
       getItinerarySessionMock.mockResolvedValue(null);
     });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.95,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'I can suggest restaurants for your trip. Which town or area are you interested in?',
+      followUpQuestion: { text: 'Which town or area are you interested in?', expectedAnswerType: 'destination' } });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('I am looking for a restaurant, not a hotel'),
       'corr-restaurant-overrides-itinerary'
     );
 
-    expect(reply).toContain('Which town or area should I search?');
+    expect(reply).toContain('Which town or area are you interested in?');
     expect(clearItinerarySessionMock).not.toHaveBeenCalled();
     expect(saveRestaurantFormSentMock).not.toHaveBeenCalled();
     expect(saveItineraryEditingMock).not.toHaveBeenCalled();
@@ -1495,9 +2063,15 @@ describe('webhook hotel search flow', () => {
       taskTransition: 'switch',
       suggestedAction: 'execute_tool',
       confidence: 0.9,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'restaurant_search',
+        source: { workflow: 'hotel', id: 'hotel-results-source', expectedRevision: 3, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'restaurant', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: { location: 'Galle' } },
+      responseText: 'I can start restaurant discovery in Galle and keep your hotel request saved.',
     });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('Find a seafood restaurant in Galle'),
       'corr-hotel-to-restaurant'
     );
@@ -1510,7 +2084,7 @@ describe('webhook hotel search flow', () => {
     expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
   });
 
-  it('uses centrally transferred hotel context for a dining handoff without the retired confirmation handler', async () => {
+  it('answers an informational dining question using hotel context without switching workflows', async () => {
     let hotel: any = {
       userId: 'whatsapp:+15550009999', id: 'hotel-hikkaduwa', stage: 'booking_provider_pending',
       state: 'booking_provider_pending', lifecycleStatus: 'active',
@@ -1519,20 +2093,18 @@ describe('webhook hotel search flow', () => {
     };
     let restaurant: any = null;
     getHotelSearchSessionMock.mockImplementation(async () => hotel);
-    pauseHotelSearchSessionMock.mockImplementation(async () => { hotel = { ...hotel, lifecycleStatus: 'paused' }; });
     getRestaurantSearchSessionMock.mockImplementation(async () => restaurant);
-    saveRestaurantAwaitingPreferencesMock.mockImplementation(async (_userId: string, criteria: Record<string, unknown>) => {
-      restaurant = { id: 'restaurant-hikkaduwa', revision: 1, lifecycleStatus: 'active',
-        state: 'awaiting_preferences', stage: 'awaiting_preferences', criteria,
-        updatedAt: '2026-10-29T08:02:00.000Z' };
-    });
-    llmDecideMock.mockResolvedValue({ intent: 'search_restaurants', parameters: {}, missingFields: ['location'],
-      suggestedAction: 'ask_missing', taskTransition: 'switch', confidence: 0.95 });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], suggestedAction: 'none', taskTransition: 'none', confidence: 0.95,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Hikkaduwa has relaxed seaside dining nearby. I can help explore options while keeping your hotel request saved.' });
 
-    const first = await processInboundMessage(buildTextMessage('What can I do for dinner there?'), 'corr-dining-there');
+    const first = await processCanonicalReply(buildTextMessage('What can I do for dinner there?'), 'corr-dining-there');
     expect(first).toContain('Hikkaduwa');
-    expect(hotel.lifecycleStatus).toBe('paused');
-    expect(restaurant.criteria.location).toBe('Hikkaduwa');
+    expect(hotel.lifecycleStatus).toBe('active');
+    expect(restaurant).toBeNull();
+    expect(pauseHotelSearchSessionMock).not.toHaveBeenCalled();
+    expect(saveRestaurantAwaitingPreferencesMock).not.toHaveBeenCalled();
     expect(saveRestaurantLocationConfirmationMock).not.toHaveBeenCalled();
     expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
   });
@@ -1549,7 +2121,7 @@ describe('webhook hotel search flow', () => {
       parameters: {}, missingFields: [], suggestedAction: 'clarify',
       taskTransition: 'none', confidence: 0.96 });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('Will it rain there tonight?'), 'corr-pending-dinner-weather'
     );
 
@@ -1562,67 +2134,93 @@ describe('webhook hotel search flow', () => {
   it('honours a restaurant location confirmation with normal routing enabled', async () => {
     process.env.LEGACY_CONVERSATION_ROUTING_FALLBACK = 'false';
     getRestaurantSearchSessionMock.mockResolvedValue({
-      userId: 'whatsapp:+15550009999', id: 'restaurant-pending-mirissa',
+      userId: 'whatsapp:+15550009999', id: 'restaurant-pending-mirissa', revision: 0,
       state: 'confirming_location', stage: 'awaiting_preferences',
-      lifecycleStatus: 'active', pendingLocationConfirmation: 'Mirissa',
-      originalMessage: 'Find restaurants there', criteria: {},
+      lifecycleStatus: 'active', pendingLocationConfirmation: 'Mirissa', criteria: {},
       updatedAt: '2026-10-29T08:01:00.000Z',
     });
-    llmDecideMock.mockResolvedValue({ intent: 'search_restaurants',
-      parameters: { location: 'Mirissa' }, missingFields: [],
-      suggestedAction: 'ask_missing', confidence: 0.95 });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'unclear', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'clarify', confidence: 0.2,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Could you confirm the area you meant?' });
 
-    const reply = await processInboundMessage(buildTextMessage('Yes Mirissa'),
+    const reply = await processCanonicalReply(buildTextMessage('Mirissa'),
       'corr-phase4-location-confirmation');
 
-    expect(reply).toContain('Mirissa');
-    expect(applyRestaurantCriteriaPatchMock).toHaveBeenCalled();
+    // Legacy pendingLocationConfirmation is not a substitute for a persisted
+    // canonical pending question; a valid Restaurant → Mirissa continuation
+    // is covered by the canonical multi-turn journey above.
+    expect(reply).toContain('could not safely change');
+    expect(applyRestaurantCriteriaPatchMock).not.toHaveBeenCalled();
     expect(saveRestaurantAwaitingPreferencesMock).not.toHaveBeenCalled();
     expect(saveRestaurantFormSentMock).not.toHaveBeenCalled();
   });
 
   it('saves a dinner date expressed without a correction keyword and retains the location', async () => {
-    getRestaurantSearchSessionMock.mockResolvedValue({
+    const restaurant = {
       userId: 'whatsapp:+15550009999', id: 'dinner-date-correction', revision: 3,
       state: 'awaiting_preferences', stage: 'awaiting_preferences', lifecycleStatus: 'active',
       criteria: { location: 'Hikkaduwa', diningDate: '2026-12-01' },
       updatedAt: '2026-11-03T08:00:00.000Z',
+    };
+    getRestaurantSearchSessionMock.mockResolvedValue(restaurant);
+    applyRestaurantCriteriaPatchMock.mockImplementation(async (_userId, expectedRevision, fields) => {
+      Object.assign(restaurant, { revision: expectedRevision + 1,
+        criteria: { ...restaurant.criteria, ...fields } });
+      return { status: 'durable' };
     });
     llmDecideMock.mockResolvedValue({ intent: 'search_restaurants', parameters: {},
       fieldUpdates: { diningDate: '2026-12-02' }, missingFields: [],
       suggestedAction: 'ask_missing', proposedAction: { name: 'none', arguments: {} },
       responseText: 'I have updated dinner to 2 December in Hikkaduwa.',
-      taskTransition: 'continue', confidence: 0.95 });
+      taskTransition: 'continue', confidence: 0.95,
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'restaurant_search',
+        source: { workflow: 'restaurant', id: 'dinner-date-correction', expectedRevision: 3, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'restaurant', id: 'dinner-date-correction', expectedRevision: 3, expectedLifecycleStatus: 'active' },
+        criteria: { location: 'Hikkaduwa', diningDate: '2026-12-02' } } });
 
-    const reply = await processInboundMessage(
+    const result = await processNormalizedInboundMessage(
       buildTextMessage('Could we have dinner on 2026-12-02?'), 'corr-dinner-date-correction'
     );
+    const reply = result.reply;
 
     expect(reply).toContain('updated dinner to 2 December');
     expect(applyRestaurantCriteriaPatchMock).toHaveBeenCalledWith(
       'whatsapp:+15550009999', 3,
       expect.objectContaining({ location: 'Hikkaduwa', diningDate: '2026-12-02' })
     );
+    expect(restaurant).toMatchObject({ revision: 4, criteria: { location: 'Hikkaduwa', diningDate: '2026-12-02' } });
     expect(handleRestaurantBrowseSearchMock).not.toHaveBeenCalled();
     expect(saveRestaurantFormSentMock).not.toHaveBeenCalled();
   });
 
   it('adds a dining preference without changing the saved location or date', async () => {
-    getRestaurantSearchSessionMock.mockResolvedValue({
+    const restaurant = {
       userId: 'whatsapp:+15550009999', id: 'dinner-preference', revision: 4,
       state: 'awaiting_preferences', stage: 'awaiting_preferences', lifecycleStatus: 'active',
       criteria: { location: 'Hikkaduwa', diningDate: '2026-12-02', guests: 2 },
       updatedAt: '2026-11-03T08:00:00.000Z',
+    };
+    getRestaurantSearchSessionMock.mockResolvedValue(restaurant);
+    applyRestaurantCriteriaPatchMock.mockImplementation(async (_userId, expectedRevision, fields) => {
+      Object.assign(restaurant, { revision: expectedRevision + 1,
+        criteria: { ...restaurant.criteria, ...fields } });
+      return { status: 'durable' };
     });
     llmDecideMock.mockResolvedValue({ intent: 'search_restaurants', parameters: {},
       fieldUpdates: { additionalPreferences: 'Beachfront seating' }, missingFields: [],
       suggestedAction: 'ask_missing', proposedAction: { name: 'none', arguments: {} },
       responseText: 'I have noted your preference for somewhere closer to the beach.',
-      taskTransition: 'continue', confidence: 0.95 });
+      taskTransition: 'continue', confidence: 0.95,
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'restaurant_search',
+        source: { workflow: 'restaurant', id: 'dinner-preference', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'restaurant', id: 'dinner-preference', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        criteria: { location: 'Hikkaduwa', diningDate: '2026-12-02', guests: 2,
+          additionalPreferences: 'Somewhere closer to the beach' } } });
 
-    const reply = await processInboundMessage(
+    const result = await processNormalizedInboundMessage(
       buildTextMessage('Somewhere closer to the beach'), 'corr-dinner-beach-preference'
     );
+    const reply = result.reply;
 
     expect(reply).toContain('closer to the beach');
     expect(applyRestaurantCriteriaPatchMock).toHaveBeenCalledWith(
@@ -1630,6 +2228,10 @@ describe('webhook hotel search flow', () => {
       expect.objectContaining({ location: 'Hikkaduwa', diningDate: '2026-12-02', guests: 2,
         additionalPreferences: 'Somewhere closer to the beach' })
     );
+    expect(restaurant).toMatchObject({ revision: 5, criteria: {
+      location: 'Hikkaduwa', diningDate: '2026-12-02', guests: 2,
+      additionalPreferences: 'Somewhere closer to the beach',
+    } });
     expect(handleRestaurantBrowseSearchMock).not.toHaveBeenCalled();
     expect(saveRestaurantFormSentMock).not.toHaveBeenCalled();
   });
@@ -1654,17 +2256,22 @@ describe('webhook hotel search flow', () => {
         results: [], resultBatches: [], nextOffset: 0, updatedAt: '2026-06-01T10:01:00.000Z' };
     });
     llmDecideMock.mockResolvedValue({
-      intent: 'search_excursions',
+      intent: 'excursion_search',
       responseText: 'Absolutely — let’s switch from stays to experiences in Hikkaduwa.',
       parameters: { destination: 'Hikkaduwa' },
       missingFields: [],
       taskTransition: 'switch',
       suggestedAction: 'execute_tool',
       confidence: 0.9,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'excursion_search',
+        source: { workflow: 'hotel', id: 'hotel-results-excursion-source', expectedRevision: 3, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'excursion', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: { destination: 'Hikkaduwa' } },
     });
 
-    const reply = await processInboundMessage(
-      buildTextMessage('What activity can I do in Hikkaduwa?'),
+    const reply = await processCanonicalReply(
+      buildTextMessage('Switch to excursions in Hikkaduwa.'),
       'corr-hotel-to-excursion'
     );
 
@@ -1676,8 +2283,8 @@ describe('webhook hotel search flow', () => {
   });
 
   it('pauses an itinerary for hotel discovery without opening a form', async () => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
     getItinerarySessionMock.mockResolvedValue({
+      id: 'itinerary-before-hotel-discovery', revision: 2, lifecycleStatus: 'active',
       userId: 'whatsapp:+15550009999',
       criteria: {
         arrivalDate: '2026-07-12',
@@ -1694,9 +2301,18 @@ describe('webhook hotel search flow', () => {
       updatedAt: '2026-06-01T10:00:00.000Z',
       expiresAt: '2026-06-08T10:00:00.000Z',
     });
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'hotel_search',
+      parameters: { location: 'Kandy' }, missingFields: ['checkin_date', 'checkout_date'],
+      taskTransition: 'switch', suggestedAction: 'ask_missing', confidence: 0.97,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'switch', intent: 'hotel_search',
+        source: { workflow: 'itinerary', id: 'itinerary-before-hotel-discovery', expectedRevision: 2,
+          expectedLifecycleStatus: 'active' },
+        target: { workflow: 'hotel', id: null, expectedRevision: null, expectedLifecycleStatus: 'absent' },
+        criteria: { location: 'Kandy' } },
+      responseText: 'I can help find stays around Kandy. What dates are you considering?' });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('can you help me find a hotel in kandy'),
       'corr-hotel-overrides-itinerary'
     );
@@ -1705,31 +2321,41 @@ describe('webhook hotel search flow', () => {
     expect(reply).not.toContain('/forms/hotel/');
     expect(clearItinerarySessionMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
-    expect(saveAwaitingPreferencesMock).toHaveBeenCalled();
+    expect(saveAwaitingPreferencesMock).toHaveBeenCalledWith('whatsapp:+15550009999',
+      expect.objectContaining({ location: 'Kandy' }), expect.any(Object));
+    expect(pauseItinerarySessionMock).toHaveBeenCalledWith('whatsapp:+15550009999');
     expect(handleMessageMock).not.toHaveBeenCalled();
     expect(saveItineraryEditingMock).not.toHaveBeenCalled();
   });
 
-  it('switches a bare hotels question while preserving the unfinished itinerary', async () => {
+  it('answers a hotel information question without switching an unfinished itinerary', async () => {
     getItinerarySessionMock.mockResolvedValue(buildItinerarySession({
+      id: 'itinerary-hotel-info', revision: 1, lifecycleStatus: 'active',
       state: 'awaiting_preferences',
       criteria: { arrivalDate: '2026-07-12', departureDate: '2026-07-19', adults: 2 },
     }));
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry',
+      parameters: { destination: 'Kandy' }, missingFields: [], taskTransition: 'none',
+      suggestedAction: 'none', confidence: 0.96, proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Kandy offers a range of stays, from guesthouses to boutique hotels. Your itinerary remains saved.' });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('What about hotels around Kandy?'),
       'corr-hotels-overrides-itinerary'
     );
 
-    expect(reply).toContain('stays around Kandy');
+    expect(reply).toContain('Kandy offers a range of stays');
     expect(reply).not.toContain('/forms/hotel/');
     expect(clearItinerarySessionMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
+    expect(saveAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(pauseItinerarySessionMock).not.toHaveBeenCalled();
     expect(planItineraryMock).not.toHaveBeenCalled();
   });
 
   it('does not revive a saved itinerary form after reset when asked for a hotel', async () => {
-    getItinerarySessionMock.mockResolvedValue(buildItinerarySession({
+    getItinerarySessionMock.mockResolvedValue(buildItinerarySession({ id: 'itinerary-old-before-reset',
+      revision: 1, lifecycleStatus: 'active',
       state: 'awaiting_preferences',
     }));
     clearItinerarySessionMock.mockImplementation(async () => {
@@ -1753,11 +2379,15 @@ describe('webhook hotel search flow', () => {
         : null
     );
 
-    await processInboundMessage(buildTextMessage('reset'), 'corr-reset-before-hotel');
-    const reply = await processInboundMessage(buildTextMessage('hotel'), 'corr-hotel-after-reset');
+    await processNormalizedInboundMessage(buildTextMessage('reset'), 'corr-reset-before-hotel');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Which town or area would you like to explore?',
+      followUpQuestion: { text: 'Which town or area would you like to explore?', expectedAnswerType: 'destination' } });
+    const reply = await processCanonicalReply(buildTextMessage('hotel'), 'corr-hotel-after-reset');
 
     expect(clearItineraryWorkspaceMock).not.toHaveBeenCalled();
-    expect(reply).toContain('Which town or area');
+    expect(reply).toContain('Which town or area would you like to explore?');
     expect(reply).not.toContain('/forms/hotel/');
     expect(planItineraryMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
@@ -1765,21 +2395,27 @@ describe('webhook hotel search flow', () => {
 
   it('keeps a day-specific hotel change inside the active itinerary', async () => {
     getItinerarySessionMock.mockResolvedValue(buildItinerarySession({
+      id: 'itinerary-day-hotel-change', revision: 1, lifecycleStatus: 'active',
       state: 'showing_itinerary',
       itinerary: buildGeneratedItinerary(),
     }));
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Which day and part of the itinerary would you like to change?',
+      followUpQuestion: { text: 'Which day and part of the itinerary would you like to change?', expectedAnswerType: 'detail' } });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('change hotel on day 2'),
       'corr-itinerary-hotel-edit'
     );
 
-    expect(reply).toContain('Which day and part');
+    expect(reply).toContain('Which day and part of the itinerary');
     expect(saveItineraryEditingMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
   });
 
-  it('restores the latest submitted restaurant form and asks for extra preferences', async () => {
+  it('does not restore a historical restaurant form from an ambiguous canonical reply', async () => {
     getLatestServiceRequestMock.mockImplementation(async (_userId: string, type: string) =>
       type === 'restaurant'
         ? {
@@ -1803,20 +2439,16 @@ describe('webhook hotel search flow', () => {
         : null
     );
 
-    const reply = await processInboundMessage(buildTextMessage('done'), 'corr-restaurant-form');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.91,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Would you like to continue an earlier dining request or start something new?',
+      followUpQuestion: { text: 'Would you like to continue an earlier dining request or start something new?', expectedAnswerType: 'confirmation' } });
+    const reply = await processCanonicalReply(buildTextMessage('done'), 'corr-restaurant-form');
 
-    expect(reply).toContain("I've gathered the following dining preferences");
-    expect(reply).toContain('Location: Galle');
-    expect(reply).toContain('Cuisine: Seafood');
-    expect(reply).toContain('Budget: $$');
-    expect(saveRestaurantAwaitingPreferencesMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({
-        location: 'Galle',
-        cuisine: 'Seafood',
-        priceRange: '$$',
-      })
-    );
+    expect(reply).toContain('continue an earlier dining request or start something new');
+    expect(saveRestaurantAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
+    expect(handleRestaurantBrowseSearchMock).not.toHaveBeenCalled();
   });
 
   it('does not search on a preference alone, then searches when options are requested', async () => {
@@ -1844,6 +2476,11 @@ describe('webhook hotel search flow', () => {
       expiresAt: '2026-06-02T10:00:00.000Z',
     };
     getRestaurantSearchSessionMock.mockImplementation(async () => restaurantSession);
+    applyRestaurantCriteriaPatchMock.mockImplementation(async (_userId, expectedRevision, fields) => {
+      restaurantSession = { ...restaurantSession, revision: expectedRevision + 1,
+        criteria: { ...restaurantSession.criteria, ...fields } };
+      return { status: 'durable' };
+    });
     saveRestaurantSearchingMock.mockImplementation(async () => {
       restaurantSession = { ...restaurantSession, stage: 'searching', revision: restaurantSession.revision + 1 };
     });
@@ -1860,16 +2497,32 @@ describe('webhook hotel search flow', () => {
       },
     });
 
-    const preferenceReply = await processInboundMessage(
+    llmDecideMock.mockResolvedValueOnce({ contractVersion: '2.0', intent: 'restaurant_search',
+      parameters: { location: 'Galle', additionalPreferences: 'quiet ocean view table' },
+      fieldUpdates: { additionalPreferences: 'quiet ocean view table' }, missingFields: [],
+      taskTransition: 'continue', suggestedAction: 'none', confidence: 0.97,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'restaurant_search',
+        source: { workflow: 'restaurant', id: 'restaurant-delivery-session', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'restaurant', id: 'restaurant-delivery-session', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        criteria: { location: 'Galle', diningDate: '2026-06-12', diningTime: '19:30', guests: 2,
+          cuisine: 'Seafood', priceRange: '$$', additionalPreferences: 'quiet ocean view table' } },
+      responseText: 'I have noted the quiet ocean-view preference. Would you like me to show options now?' });
+    const preferenceReply = await processCanonicalReply(
       buildTextMessage('quiet ocean view table'),
       'corr-restaurant-search'
     );
 
-    expect(preferenceReply).toContain('cuisine or atmosphere');
+    expect(preferenceReply).toContain('show options now');
     expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
-    const reply = await processInboundMessage(buildTextMessage('show options'), 'corr-restaurant-search-confirmed');
+    llmDecideMock.mockResolvedValueOnce({ contractVersion: '2.0', intent: 'restaurant_search',
+      parameters: { location: 'Galle' }, missingFields: [], taskTransition: 'continue',
+      suggestedAction: 'execute_tool', confidence: 0.98, recommendedSchema: 'search_restaurants',
+      proposedAction: { name: 'search', arguments: { schemaId: 'search_restaurants' } },
+      responseText: 'I will search for restaurant discovery options in Galle.' });
+    const reply = await processCanonicalReply(buildTextMessage('show options'), 'corr-restaurant-search-confirmed');
 
-    expect(reply).toContain('searching the best restaurant matches');
+    expect(reply).toContain('look for places to eat around Galle');
     expect(saveRestaurantSearchingMock).toHaveBeenCalledWith(
       'whatsapp:+15550009999',
       expect.objectContaining({
@@ -1887,7 +2540,7 @@ describe('webhook hotel search flow', () => {
         expect.objectContaining({ body: expect.stringContaining('I found these restaurant matches') }),
         expect.objectContaining({ body: expect.stringContaining('Why Yana picked it:') }),
       ]),
-      expect.objectContaining({ voice: undefined, from: 'whatsapp:+15550000000', shouldContinue: expect.any(Function) })
+      expect.objectContaining({ voice: false, from: 'whatsapp:+15550000000', shouldContinue: expect.any(Function) })
     );
     await vi.waitFor(() => {
       expect(saveRestaurantResultsMock).toHaveBeenCalledWith(
@@ -1927,7 +2580,7 @@ describe('webhook hotel search flow', () => {
       expect.objectContaining({ location: 'Colombo', diningStyle: 'romantic', specialOccasion: 'anniversary' }));
   });
 
-  it('routes no to the newer restaurant form even if an old itinerary session remains', async () => {
+  it('does not treat an unbound no as authorization to search a restaurant or itinerary', async () => {
     getItinerarySessionMock.mockResolvedValue(buildItinerarySession({
       criteria: {
         arrivalDate: '2026-07-12', departureDate: '2026-07-19', adults: 2,
@@ -1950,13 +2603,15 @@ describe('webhook hotel search flow', () => {
       browseResponse: { provider: 'google_places', results: [] },
     });
 
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.95,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'What would you like to do with your current request?',
+      followUpQuestion: { text: 'What would you like to do with your current request?', expectedAnswerType: 'detail' } });
     const reply = await processInboundMessage(buildTextMessage('no'), 'corr-restaurant-no-with-old-itinerary');
 
-    expect(reply).toContain('searching the best restaurant matches');
-    expect(saveRestaurantSearchingMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({ location: 'Moratuwa', additionalPreferences: undefined })
-    );
+    expect(reply).toContain('What would you like to do with your current request?');
+    expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
+    expect(handleRestaurantBrowseSearchMock).not.toHaveBeenCalled();
     expect(planItineraryMock).not.toHaveBeenCalled();
     expect(saveItineraryPlanningMock).not.toHaveBeenCalled();
   });
@@ -2007,6 +2662,12 @@ describe('webhook hotel search flow', () => {
       updatedAt: '2026-10-18T10:00:00.000Z',
     };
     getRestaurantSearchSessionMock.mockResolvedValue(restaurant);
+    llmDecideMock.mockResolvedValue({ intent: 'restaurant_search', parameters: {}, fieldUpdates: {},
+      missingFields: [], taskTransition: 'resume', suggestedAction: 'none', confidence: 0.95,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'I resumed your restaurant request.',
+      structuredOperation: { action: 'workflow_transition', operation: 'resume', intent: 'restaurant_search',
+        source: null, target: { workflow: 'restaurant', id: 'restaurant-paused', expectedRevision: 3,
+          expectedLifecycleStatus: 'paused' }, criteria: {} } });
 
     const result = await processNormalizedInboundMessage(buildTextMessage('resume'), 'corr-resume-restaurant');
 
@@ -2037,7 +2698,7 @@ describe('webhook hotel search flow', () => {
     expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
   });
 
-  it('keeps no with the itinerary when the newest submitted form is an itinerary', async () => {
+  it('does not treat an unbound no as authorization to regenerate a historical itinerary', async () => {
     getItinerarySessionMock.mockResolvedValue(buildItinerarySession({
       criteria: {
         arrivalDate: '2026-10-20', arrivalTime: '10:00',
@@ -2052,10 +2713,15 @@ describe('webhook hotel search flow', () => {
       createdAt: new Date('2026-10-18T09:00:00.000Z'),
     });
 
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.95,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Would you like to resume or change your itinerary?',
+      followUpQuestion: { text: 'Would you like to resume or change your itinerary?', expectedAnswerType: 'confirmation' } });
     const reply = await processInboundMessage(buildTextMessage('no'), 'corr-itinerary-newer-than-restaurant');
 
-    expect(reply).toContain('prepared your itinerary');
-    expect(planItineraryMock).toHaveBeenCalled();
+    expect(reply).toContain('resume or change your itinerary');
+    expect(planItineraryMock).not.toHaveBeenCalled();
+    expect(saveItineraryPlanningMock).not.toHaveBeenCalled();
     expect(saveRestaurantSearchingMock).not.toHaveBeenCalled();
   });
 
@@ -2098,7 +2764,7 @@ describe('webhook hotel search flow', () => {
     expect(buildRestaurantBrowseResultsPageReplyMock).not.toHaveBeenCalled();
   });
 
-  it('stores restaurant selection and opens reservation placeholder', async () => {
+  it('does not treat unbound numeric restaurant text as a result-selection authorization', async () => {
     getRestaurantSearchSessionMock.mockResolvedValue({
       userId: 'whatsapp:+15550009999',
       whatsappUserId: 'whatsapp:+15550009999',
@@ -2122,15 +2788,20 @@ describe('webhook hotel search flow', () => {
       selectedAt: '2026-06-01T10:00:00.000Z',
     });
 
-    const reply = await processInboundMessage(buildTextMessage('book 1'), 'corr-restaurant-book');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Which restaurant would you like to know about? Please select it from the displayed options.' });
+    const reply = await processCanonicalReply(buildTextMessage('book 1'), 'corr-restaurant-book');
 
-    expect(reply).toContain('Selected: Sea View Grill');
-    expect(reply).toContain('does not currently have a live restaurant reservation connection');
-    expect(reply).toContain('cannot check table availability or reserve it');
+    expect(reply).toContain('Which restaurant would you like to know about?');
+    expect(selectRestaurantMock).not.toHaveBeenCalled();
+    expect(handleRestaurantBrowseSearchMock).not.toHaveBeenCalled();
   });
 
-  it('clears restaurant state on reset', async () => {
+  it('preserves restaurant state for the canonical reset transaction', async () => {
     getRestaurantSearchSessionMock.mockResolvedValue({
+      id: 'restaurant-reset-workflow', revision: 4, lifecycleStatus: 'active',
       userId: 'whatsapp:+15550009999',
       whatsappUserId: 'whatsapp:+15550009999',
       stage: 'results',
@@ -2146,11 +2817,27 @@ describe('webhook hotel search flow', () => {
       expiresAt: '2026-06-02T10:00:00.000Z',
     });
 
-    const reply = await processInboundMessage(buildTextMessage('reset'), 'corr-restaurant-reset');
+    const { reply } = await processNormalizedInboundMessage(buildTextMessage('reset'), 'corr-restaurant-reset');
 
     expect(reply).toContain('Your saved requests are paused');
     expect(clearRestaurantSearchSessionMock).not.toHaveBeenCalled();
     expect(pauseRestaurantSearchSessionMock).toHaveBeenCalledWith('whatsapp:+15550009999');
+  });
+
+  it('keeps a committed reset successful when disposable cache cleanup fails afterward', async () => {
+    clearProfileGateRequestMock.mockRejectedValueOnce(new Error('synthetic cache outage'));
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { reply } = await processNormalizedInboundMessage(buildTextMessage('reset'),
+        'corr-reset-cache-cleanup-failure');
+      expect(reply).toContain('Your conversation context has been reset');
+      expect(reply).toContain('Your saved requests are paused');
+      expect(reply).not.toContain('could not save this change safely');
+      expect(warning).toHaveBeenCalledWith('conversation_reset_cache_cleanup_failed', expect.objectContaining({
+        stage: 'profile_gate', correlationId: 'corr-reset-cache-cleanup-failure', redacted: true,
+      }));
+      expect(JSON.stringify(warning.mock.calls)).not.toContain('synthetic cache outage');
+    } finally { warning.mockRestore(); }
   });
 
   it('transcribes a restaurant voice note and starts restaurant flow', async () => {
@@ -2162,6 +2849,11 @@ describe('webhook hotel search flow', () => {
       bytes: 2048,
       model: 'transcription-test-model',
     });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'I can help find somewhere to eat. Which town or area should I look in?',
+      followUpQuestion: { text: 'Which town or area should I look in?', expectedAnswerType: 'location' } });
 
     const result = await processWebhookPayload(buildAudioPayload(), 'corr-restaurant-voice');
 
@@ -2169,9 +2861,58 @@ describe('webhook hotel search flow', () => {
     expect(accepted).toHaveBeenCalledWith(expect.objectContaining({
       userId: result.inboundMessage.from, eventType: 'audio', channel: 'whatsapp_twilio',
     }));
-    expect(result.reply).toContain('Which town or area should I search?');
+    expect(result.reply).toContain('town or area');
     expect(saveRestaurantFormSentMock).not.toHaveBeenCalled();
+    expect(saveRestaurantAwaitingPreferencesMock).not.toHaveBeenCalled();
     accepted.mockRestore();
+  });
+
+  it('transcribes an explicit hotel discovery request and searches through canonical CORE processing', async () => {
+    transcribeMock.mockResolvedValue({
+      transcript: 'I want to find a hotel in Colombo Beachview preferably for tomorrow night.',
+      contentType: 'audio/ogg', bytes: 2048, model: 'transcription-test-model',
+    });
+    llmDecideMock.mockResolvedValue({ intent: 'search_hotels', parameters: { location: 'Colombo' },
+      missingFields: [], suggestedAction: 'execute_tool', confidence: 0.96,
+      taskTransition: 'continue', recommendedSchema: 'search_hotels',
+      proposedAction: { name: 'search', arguments: { schemaId: 'search_hotels' } },
+      responseText: 'I’ll look for hotel discovery options in Colombo. Availability for tomorrow is not confirmed.' });
+    handleBrowseSearchMock.mockResolvedValue({ status: 'browse_results', criteria: { location: 'Colombo' },
+      reply: 'Here are hotel discovery options in Colombo. These listings do not confirm availability.' });
+
+    const result = await processWebhookPayload(buildAudioPayload(), 'corr-voice-colombo-hotel-search');
+
+    expect(result.inboundMessage.inputType).toBe('voice');
+    expect(result.reply).toContain('I heard:');
+    expect(result.reply).toContain('look for stays around Colombo');
+    expect(result.reply).toContain('Availability and prices are not confirmed');
+    await vi.waitFor(() => expect(handleBrowseSearchMock).toHaveBeenCalledWith(
+      { location: 'Colombo' }, expect.any(Object)));
+    expect(handleBrowseSearchMock).toHaveBeenCalledOnce();
+    expect(saveHotelFormSentMock).not.toHaveBeenCalled();
+  });
+
+  it('does not claim to search after a malformed hotel action proposal on a voice turn', async () => {
+    transcribeMock.mockResolvedValue({
+      transcript: 'Can you help me find a hotel in Colombo?',
+      contentType: 'audio/ogg', bytes: 2048, model: 'transcription-test-model',
+    });
+    // This is the safe parser outcome for the malformed structured operation
+    // observed in the runtime: CORE sees clarification, not the discarded
+    // operation or the model's unsupported promise to search.
+    llmDecideMock.mockResolvedValue({ intent: 'search_hotels', parameters: { location: 'Colombo' },
+      missingFields: [], suggestedAction: 'clarify', clarificationRequired: true,
+      clarificationQuestion: 'I haven’t started a hotel search yet because I couldn’t validate the request safely. Would you like to try again or clarify what you need?',
+      confidence: 0.95, proposedAction: { name: 'none', arguments: {} } });
+
+    const result = await processWebhookPayload(buildAudioPayload(), 'corr-voice-hotel-claim');
+
+    expect(result.inboundMessage.inputType).toBe('voice');
+    expect(result.reply).toContain('I haven’t started a hotel search yet');
+    expect(result.reply).not.toContain('Sure thing');
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+    expect(saveSearchingMock).not.toHaveBeenCalled();
+    expect(saveHotelFormSentMock).not.toHaveBeenCalled();
   });
 
   it('semantically interprets one Meta Flow event before CORE reconciles it', async () => {
@@ -2186,11 +2927,16 @@ describe('webhook hotel search flow', () => {
     const tokens = initFormTokenService(new FormTokenService());
     const token = tokens.createToken(userId, 'restaurant');
     tokens.bindRevision(token, 'restaurant', 2, session.id);
+    const responseData = { flow_token: token, location: 'Galle', diningDate: '2026-12-01', diningTime: '19:00',
+      guests: '2', priceRange: '$$', cuisine: 'Seafood' };
+    llmDecideMock.mockResolvedValue({ intent: 'restaurant_search', parameters: {}, missingFields: [],
+      suggestedAction: 'none', confidence: .99, structuredOperation: { action: 'submit_form', formType: 'restaurant',
+        workflowId: session.id, expectedRevision: session.revision,
+        payloadDigest: createHash('sha256').update(JSON.stringify(responseData)).digest('hex') } });
     const message = normalizeMetaWhatsAppInboundMessage({ entry: [{ changes: [{ value: {
       messages: [{ id: 'wamid.shared-flow', from: '15550009999', type: 'interactive',
         interactive: { type: 'nfm_reply', nfm_reply: { response_json: JSON.stringify({
-          flow_token: token, location: 'Galle', diningDate: '2026-12-01', diningTime: '19:00',
-          guests: '2', priceRange: '$$', cuisine: 'Seafood',
+          ...responseData,
         }) } } }],
     } }] }] });
     const accepted = vi.spyOn(getConversationControlPlane(), 'acceptEvent');
@@ -2235,11 +2981,16 @@ describe('webhook hotel search flow', () => {
       bytes: 2048,
       model: 'transcription-test-model',
     });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'I can help find somewhere to eat. Which town or area should I look in?',
+      followUpQuestion: { text: 'Which town or area should I look in?', expectedAnswerType: 'location' } });
 
     const result = await processWebhookPayload(buildAudioPayload(), 'corr-first-voice');
 
     expect(result.reply).toMatch(/^I heard: "I'm hungry"\n\nHi there! Sure, let me help with that\./);
-    expect(result.reply).toContain('Which town or area should I search?');
+    expect(result.reply).toContain('town or area');
   });
 
   it.each([
@@ -2255,57 +3006,49 @@ describe('webhook hotel search flow', () => {
     'I am looking for experiences in Colombo.',
     'Show me local sights in Negombo.',
   ])('asks for the area before showing excursion discovery suggestions: %s', async (message) => {
-    handleMessageMock.mockResolvedValue({ handled: false });
-    const reply = await processInboundMessage(buildTextMessage(message), 'corr-excursion-intent');
+    const destination = message.match(/(?:in|around) (Kandy|Galle|Colombo|Negombo)\b/i)?.[1];
+    const responseText = destination
+      ? `I can suggest activities around ${destination}. What kind of experience would you enjoy?`
+      : 'Which town or area would you like to explore for activities?';
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry',
+      parameters: destination ? { destination } : {}, missingFields: [], taskTransition: 'none',
+      suggestedAction: 'ask_missing', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} }, responseText,
+      ...(destination ? {} : { followUpQuestion: { text: responseText, expectedAnswerType: 'destination' } }) });
+    const reply = await processCanonicalReply(buildTextMessage(message), `corr-excursion-intent-${message.length}`);
 
-    if (/\b(?:in Kandy|around Galle|in Colombo|in Negombo)\b/i.test(message)) {
-      expect(reply).toContain('suggestions shortly');
+    if (destination) {
+      expect(reply).toContain(`around ${destination}`);
     } else {
-      expect(reply).toContain('Which town or area are you interested in?');
+      expect(reply).toContain('Which town or area would you like to explore');
     }
     expect(saveExcursionFormSentMock).not.toHaveBeenCalled();
+    expect(saveExcursionAwaitingPreferencesMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
+    expect(saveExcursionSearchingMock).not.toHaveBeenCalled();
+    expect(handleExcursionBrowseSearchMock).not.toHaveBeenCalled();
   });
 
-  it('runs an exploration search instead of opening a booking form for open-ended destination ideas', async () => {
-    handleMessageMock.mockResolvedValue({ handled: false });
-    llmDecideMock.mockResolvedValue({
-      intent: 'search_excursions',
-      parameters: { location: 'Colombo', date: 'tomorrow' },
-      missingFields: [],
-      suggestedAction: 'execute_tool',
-      confidence: 0.95,
-    });
-    handleExcursionBrowseSearchMock.mockResolvedValue({
-      status: 'browse_results',
-      criteria: { destination: 'Colombo' },
-      reply: 'I found these experience matches for Colombo.',
-      browseResponse: {
-        provider: 'google_places',
-        results: [{ name: 'Galle Face Green' }, { name: 'National Museum' }],
-      },
-    });
+  it('answers an open-ended Colombo activities question without starting provider search', async () => {
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry',
+      parameters: { destination: 'Colombo' }, missingFields: [], taskTransition: 'none',
+      suggestedAction: 'none', confidence: 0.97, proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Colombo offers city walks, museums, markets and green spaces to explore at your own pace.' });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage("I'm coming to Colombo tomorrow, what can I do?"),
       'corr-excursion-explore'
     );
 
-    expect(reply).toContain('suggestions shortly');
+    expect(reply).toContain('city walks, museums, markets');
     expect(reply).not.toContain('quick excursion request form');
-    expect(saveExcursionSearchingMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({ destination: 'Colombo' })
-    );
+    expect(saveExcursionSearchingMock).not.toHaveBeenCalled();
+    expect(saveExcursionAwaitingPreferencesMock).not.toHaveBeenCalled();
     expect(saveExcursionFormSentMock).not.toHaveBeenCalled();
-    await vi.waitFor(() => expect(handleExcursionBrowseSearchMock).toHaveBeenCalled());
-    expect(handleExcursionBrowseSearchMock).toHaveBeenCalledWith(
-      expect.objectContaining({ destination: 'Colombo' }),
-      expect.objectContaining({ sessionId: 'whatsapp:+15550009999' })
-    );
+    expect(handleExcursionBrowseSearchMock).not.toHaveBeenCalled();
   });
 
-  it('restores the latest submitted excursion form and asks for extra preferences', async () => {
+  it('does not restore a historical excursion form from an ambiguous canonical reply', async () => {
     getLatestServiceRequestMock.mockImplementation(async (_userId: string, type: string) =>
       type === 'excursion'
         ? {
@@ -2331,24 +3074,21 @@ describe('webhook hotel search flow', () => {
         : null
     );
 
-    const reply = await processInboundMessage(buildTextMessage('done'), 'corr-excursion-form');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.91,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Would you like to continue an earlier excursion request or start something new?',
+      followUpQuestion: { text: 'Would you like to continue an earlier excursion request or start something new?', expectedAnswerType: 'confirmation' } });
+    const reply = await processCanonicalReply(buildTextMessage('done'), 'corr-excursion-form');
 
-    expect(reply).toContain("I've gathered the following excursion preferences");
-    expect(reply).toContain('Destination: Ella');
-    expect(reply).toContain('Experience: Hiking');
-    expect(reply).toContain('Budget: $$');
-    expect(saveExcursionAwaitingPreferencesMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({
-        destination: 'Ella',
-        category: 'Hiking',
-        budget: '$$',
-      })
-    );
+    expect(reply).toContain('continue an earlier excursion request or start something new');
+    expect(saveExcursionAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(saveExcursionSearchingMock).not.toHaveBeenCalled();
+    expect(handleExcursionBrowseSearchMock).not.toHaveBeenCalled();
   });
 
-  it('acknowledges excursion preferences immediately and searches in the background', async () => {
+  it('records excursion preferences but waits for explicit permission before searching', async () => {
     getExcursionSearchSessionMock.mockResolvedValue(buildExcursionSession({
+      id: 'excursion-preference-only', revision: 4, lifecycleStatus: 'active',
       stage: 'awaiting_preferences',
       state: 'awaiting_preferences',
       criteria: {
@@ -2369,41 +3109,29 @@ describe('webhook hotel search flow', () => {
         results: [{ name: 'Experience 1' }, { name: 'Experience 2' }, { name: 'Experience 3' }, { name: 'Experience 4' }],
       },
     });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'excursion_search',
+      parameters: { additionalPreferences: 'beginner friendly with sunset views' },
+      fieldUpdates: { additionalPreferences: 'beginner friendly with sunset views' },
+      missingFields: [], taskTransition: 'continue', suggestedAction: 'none', confidence: 0.97,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'excursion_search',
+        source: { workflow: 'excursion', id: 'excursion-preference-only', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'excursion', id: 'excursion-preference-only', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        criteria: { additionalPreferences: 'beginner friendly with sunset views' } },
+      responseText: 'I have noted those excursion preferences. Would you like me to search for options now?' });
 
     const reply = await processInboundMessage(
       buildTextMessage('I want beginner friendly with sunset views'),
       'corr-excursion-search'
     );
 
-    expect(reply).toContain('searching the best experience matches');
-    expect(saveExcursionSearchingMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({
-        destination: 'Ella',
-        additionalPreferences: 'I want beginner friendly with sunset views',
-      })
-    );
-
-    await vi.waitFor(() => {
-      expect(handleExcursionBrowseSearchMock).toHaveBeenCalled();
-      expect(sendWhatsAppMessagesMock).toHaveBeenCalled();
-    });
-    expect(sendWhatsAppMessagesMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.arrayContaining([
-        expect.objectContaining({ body: expect.stringContaining('I found these experience matches') }),
-        expect.objectContaining({ body: expect.stringContaining('Why Yana picked it:') }),
-      ]),
-      expect.objectContaining({ voice: undefined, from: 'whatsapp:+15550000000', shouldContinue: expect.any(Function) })
-    );
-    await vi.waitFor(() => {
-      expect(saveExcursionResultsMock).toHaveBeenCalledWith(
-        'whatsapp:+15550009999',
-        expect.objectContaining({ additionalPreferences: 'I want beginner friendly with sunset views' }),
-        expect.arrayContaining([expect.objectContaining({ name: 'Experience 1' })]),
-        3
-      );
-    });
+    expect(reply).toContain('noted those excursion preferences');
+    expect(applyExcursionCriteriaPatchMock).toHaveBeenCalledWith('whatsapp:+15550009999', 4,
+      expect.objectContaining({ additionalPreferences: 'beginner friendly with sunset views' }));
+    expect(saveExcursionSearchingMock).not.toHaveBeenCalled();
+    expect(handleExcursionBrowseSearchMock).not.toHaveBeenCalled();
+    expect(saveExcursionResultsMock).not.toHaveBeenCalled();
+    expect(sendWhatsAppMessagesMock).not.toHaveBeenCalled();
   });
 
   it('answers a lunch side question through the primary model without interrupting an excursion', async () => {
@@ -2449,13 +3177,17 @@ describe('webhook hotel search flow', () => {
       id: 'excursion-awaiting-time', revision: 4,
       criteria: { destination: 'Ella', preferredDate: '2026-12-01' },
     }));
+    continuationLoadMock.mockResolvedValue({
+      ...pendingContinuation('excursion', 'What departure time would suit you?', 'time'),
+      pendingQuestion: { text: 'What departure time would suit you?', expectedAnswerType: 'time',
+        workflowId: 'excursion-awaiting-time' },
+    });
     llmDecideMock.mockRejectedValue(new LLMServiceError('provider unavailable', 'UNAVAILABLE', true));
 
     const reply = await processInboundMessage(
       buildTextMessage('What are nearby lunch options?'), 'corr-excursion-lunch-unavailable'
     );
 
-    expect(reply).toContain("I've kept your current request for excursion");
     expect(reply).toContain("couldn't process that just now");
     expect(reply).not.toContain('Are you looking for things to do');
     expect(llmDecideMock).toHaveBeenCalledWith(expect.objectContaining({
@@ -2505,8 +3237,7 @@ describe('webhook hotel search flow', () => {
     expect(buildExcursionBrowseResultsPageReplyMock).not.toHaveBeenCalled();
   });
 
-  it('opens the excursion booking request form after selection', async () => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
+  it('does not open an excursion booking form from unbound numeric text', async () => {
     getExcursionSearchSessionMock.mockResolvedValue(buildExcursionSession({
       stage: 'results',
       state: 'awaiting_selection',
@@ -2516,29 +3247,27 @@ describe('webhook hotel search flow', () => {
       latestDisplayedBatchIndex: 0,
       nextOffset: 3,
     }));
-    selectExperienceMock.mockResolvedValue({
-      selectedExperienceId: 'place-1',
-      selectedExperienceSnapshot: { id: 'place-1', name: 'Little Adam Peak Walk' },
-      selectedFromBatchIndex: 0,
-      selectedDisplayNumber: 1,
-      selectedAt: '2026-06-01T10:00:00.000Z',
-    });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Which experience would you like to ask about? Please select it from the displayed options.' });
+    const reply = await processCanonicalReply(buildTextMessage('book 1'), 'corr-excursion-book');
 
-    const reply = await processInboundMessage(buildTextMessage('book 1'), 'corr-excursion-book');
-
-    expect(reply).toContain('booking request form');
-    expect(reply).toContain('https://forms.yana.example/forms/excursion_booking/');
-    expect(selectExperienceMock).toHaveBeenCalledWith('whatsapp:+15550009999', 1);
+    expect(reply).toContain('Which experience would you like to ask about?');
+    expect(selectExperienceMock).not.toHaveBeenCalled();
+    expect(saveProviderPendingMock).not.toHaveBeenCalled();
+    expect(saveExcursionFormSentMock).not.toHaveBeenCalled();
   });
 
-  it('clears excursion state on reset', async () => {
+  it('preserves excursion state for the canonical reset transaction', async () => {
     getExcursionSearchSessionMock.mockResolvedValue(buildExcursionSession({
+      id: 'excursion-reset-workflow', revision: 3, lifecycleStatus: 'active',
       stage: 'results',
       state: 'awaiting_selection',
       criteria: { destination: 'Ella' },
     }));
 
-    const reply = await processInboundMessage(buildTextMessage('reset'), 'corr-excursion-reset');
+    const { reply } = await processNormalizedInboundMessage(buildTextMessage('reset'), 'corr-excursion-reset');
 
     expect(reply).toContain('Your saved requests are paused');
     expect(clearExcursionSearchSessionMock).not.toHaveBeenCalled();
@@ -2546,45 +3275,74 @@ describe('webhook hotel search flow', () => {
   });
 
   it('transcribes an excursion voice note and starts excursion flow', async () => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
     transcribeMock.mockResolvedValue({
       transcript: 'I want a safari',
       contentType: 'audio/ogg',
       bytes: 2048,
       model: 'transcription-test-model',
     });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'excursion_search', parameters: {},
+      missingFields: ['destination'], taskTransition: 'continue', suggestedAction: 'ask_missing', confidence: 0.97,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'excursion_search',
+        source: null, target: { workflow: 'excursion', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: {} },
+      responseText: 'Which town or area are you interested in?',
+      followUpQuestion: { text: 'Which town or area are you interested in?', expectedAnswerType: 'destination' } });
 
     const result = await processWebhookPayload(buildAudioPayload(), 'corr-excursion-voice');
 
     expect(result.inboundMessage.inputType).toBe('voice');
-    expect(result.reply).toContain('Which town or area are you interested in?');
+    expect(result.reply).toContain('destination');
     expect(saveExcursionFormSentMock).not.toHaveBeenCalled();
+    expect(saveExcursionAwaitingPreferencesMock).toHaveBeenCalledWith(
+      'whatsapp:+15550009999', {}, expect.any(Object));
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(handleExcursionBrowseSearchMock).not.toHaveBeenCalled();
   });
 
   it.each([
-    'I am planning my trip.',
-    'Plan my holiday.',
-    'Plan my itinerary.',
-    "I'm visiting Sri Lanka.",
-    "I'll be here for a week.",
-    "We're travelling around Sri Lanka.",
-    'I need help planning.',
-  ])('starts the itinerary form flow for trip planning intent: %s', async (message) => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
+    { message: 'I am planning my trip.', action: 'draft' },
+    { message: 'Plan my holiday.', action: 'draft' },
+    { message: 'Plan my itinerary.', action: 'draft' },
+    { message: "I'm visiting Sri Lanka.", action: 'explore' },
+    { message: "I'll be here for a week.", action: 'explore' },
+    { message: "We're travelling around Sri Lanka.", action: 'explore' },
+    { message: 'I need help planning.', action: 'draft' },
+  ] as const)('$action itinerary handling for: $message', async ({ message, action }) => {
+    if (action === 'draft') {
+      llmDecideMock.mockResolvedValue({ intent: 'itinerary_plan', parameters: {}, missingFields: [],
+        taskTransition: 'continue', suggestedAction: 'none', confidence: 0.97,
+        proposedAction: { name: 'none', arguments: {} },
+        structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'itinerary_plan',
+          source: null, target: { workflow: 'itinerary', id: null, expectedRevision: null,
+            expectedLifecycleStatus: 'absent' }, criteria: {} },
+        responseText: 'I can help plan your trip. What dates are you considering?',
+        followUpQuestion: { text: 'What dates are you considering?', expectedAnswerType: 'date' } });
+    } else {
+      llmDecideMock.mockResolvedValue({ intent: 'general_inquiry', parameters: {}, missingFields: [],
+        taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+        proposedAction: { name: 'none', arguments: {} },
+        responseText: 'Welcome to Sri Lanka. What would you like to explore or plan?' });
+    }
 
-    const reply = await processInboundMessage(buildTextMessage(message), 'corr-itinerary-intent');
+    const reply = await processCanonicalReply(buildTextMessage(message), `corr-itinerary-intent-${message.length}`);
 
-    expect(reply).toContain('full trip');
-    expect(reply).toContain('https://forms.yana.example/forms/itinerary/');
-    expect(saveItineraryFormSentMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      message,
-      expect.objectContaining({ preferredName: 'Sam' })
-    );
+    if (action === 'draft') {
+      expect(reply).toContain('What dates are you considering?');
+      expect(saveItineraryAwaitingPreferencesMock).toHaveBeenCalledOnce();
+    } else {
+      expect(reply).toContain('What would you like to explore or plan?');
+      expect(saveItineraryAwaitingPreferencesMock).not.toHaveBeenCalled();
+    }
+    expect(saveItineraryFormSentMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
+    expect(planItineraryMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
   });
 
-  it('continues the latest submitted itinerary form when the user says done', async () => {
+  it('does not start itinerary planning from an ambiguous reply and historical form alone', async () => {
     getLatestServiceRequestMock.mockImplementation(async (_userId: string, type: string) =>
       type === 'itinerary'
         ? {
@@ -2614,19 +3372,21 @@ describe('webhook hotel search flow', () => {
       getLatestServiceRequestMock('whatsapp:+15550009999', 'itinerary')
     );
 
-    const reply = await processInboundMessage(buildTextMessage('done'), 'corr-itinerary-form');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.91,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Would you like to continue an earlier itinerary or start a new plan?',
+      followUpQuestion: { text: 'Would you like to continue an earlier itinerary or start a new plan?', expectedAnswerType: 'confirmation' } });
+    const reply = await processCanonicalReply(buildTextMessage('done'), 'corr-itinerary-form');
 
-    expect(reply).toContain('prepared your itinerary');
-    expect(reply).toContain('Route:');
-    expect(saveItineraryPlanningMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({ arrivalAirport: 'Colombo', preferredTransport: 'Private Driver' })
-    );
-    expect(planItineraryMock).toHaveBeenCalled();
+    expect(reply).toContain('continue an earlier itinerary or start a new plan');
+    expect(saveItineraryPlanningMock).not.toHaveBeenCalled();
+    expect(planItineraryMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
   });
 
   it('generates the itinerary after additional preferences', async () => {
     getItinerarySessionMock.mockResolvedValue(buildItinerarySession({
+      id: 'itinerary-additional-preferences', revision: 2, lifecycleStatus: 'active',
       state: 'awaiting_preferences',
       criteria: {
         arrivalAirport: 'Colombo',
@@ -2642,24 +3402,33 @@ describe('webhook hotel search flow', () => {
         preferredTransport: 'Private Driver',
       },
     }));
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'itinerary_plan',
+      parameters: { additionalPreferences: 'avoid long drives and add safari' },
+      fieldUpdates: { additionalPreferences: 'avoid long drives and add safari' },
+      missingFields: [], taskTransition: 'continue', suggestedAction: 'none', confidence: 0.97,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'itinerary_plan',
+        source: { workflow: 'itinerary', id: 'itinerary-additional-preferences', expectedRevision: 2, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'itinerary', id: 'itinerary-additional-preferences', expectedRevision: 2, expectedLifecycleStatus: 'active' },
+        criteria: { arrivalAirport: 'Colombo', arrivalDate: '2026-07-12', arrivalTime: '10:00',
+          departureAirport: 'Colombo', departureDate: '2026-07-19', departureTime: '21:00', adults: 2,
+          children: 0, budget: 'Comfort', travelStyle: 'Mixed', preferredTransport: 'Private Driver',
+          additionalPreferences: 'avoid long drives and add safari' } },
+      responseText: 'I have saved those preferences. Would you like me to generate the itinerary now?' });
 
     const reply = await processInboundMessage(
       buildTextMessage('avoid long drives and add safari'),
       'corr-itinerary-plan'
     );
 
-    expect(reply).toContain('prepared your itinerary');
-    expect(reply).toContain('Open your interactive itinerary');
-    expect(reply).toContain('Route:');
-    expect(saveItineraryPlanningMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({ additionalPreferences: 'avoid long drives and add safari' })
-    );
-    expect(planItineraryMock).toHaveBeenCalled();
-    expect(saveItineraryMock).toHaveBeenCalled();
+    expect(reply).toContain('Would you like me to generate the itinerary now?');
+    expect(applyItineraryCriteriaPatchMock).toHaveBeenCalledWith('whatsapp:+15550009999', 2,
+      expect.objectContaining({ additionalPreferences: 'avoid long drives and add safari' }));
+    expect(planItineraryMock).not.toHaveBeenCalled();
+    expect(saveItineraryMock).not.toHaveBeenCalled();
   });
 
-  it('continues from the latest itinerary form instead of asking hotel dates when the session is missing', async () => {
+  it('does not start itinerary planning from an ambiguous reply and a historical form alone', async () => {
     getLatestServiceRequestMock.mockImplementation(async (_userId: string, type: string) =>
       type === 'itinerary'
         ? {
@@ -2689,21 +3458,19 @@ describe('webhook hotel search flow', () => {
       getLatestServiceRequestMock('whatsapp:+15550009999', 'itinerary')
     );
 
-    const reply = await processInboundMessage(buildTextMessage('no'), 'corr-itinerary-no-session');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.91,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Would you like to continue an earlier itinerary or start a new plan?',
+      followUpQuestion: { text: 'Would you like to continue an earlier itinerary or start a new plan?', expectedAnswerType: 'confirmation' } });
+    const reply = await processCanonicalReply(buildTextMessage('no'), 'corr-itinerary-no-session');
 
-    expect(reply).toContain('prepared your itinerary');
-    expect(reply).toContain('Route:');
-    expect(reply).not.toContain('check-in');
-    expect(reply).not.toContain('check-out');
-    expect(saveItineraryPlanningMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({ arrivalAirport: 'Colombo', preferredTransport: 'Private Driver' })
-    );
-    expect(planItineraryMock).toHaveBeenCalled();
+    expect(reply).toContain('continue an earlier itinerary or start a new plan');
+    expect(saveItineraryPlanningMock).not.toHaveBeenCalled();
+    expect(planItineraryMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
   });
 
-  it('shows the next itinerary day', async () => {
+  it('does not mutate itinerary day selection from unapproved free text', async () => {
     const registryExecution = vi.spyOn(WorkflowExecutorRegistry.prototype, 'execute');
     getItinerarySessionMock.mockResolvedValue(buildItinerarySession({
       state: 'showing_itinerary',
@@ -2711,11 +3478,13 @@ describe('webhook hotel search flow', () => {
       currentDay: 1,
     }));
 
+    llmDecideMock.mockResolvedValue({ intent: 'unclear', parameters: {}, missingFields: [],
+      taskTransition: 'none', suggestedAction: 'clarify', confidence: 0.2,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Please choose a day in the itinerary view.' });
     const reply = await processInboundMessage(buildTextMessage('next day'), 'corr-itinerary-next');
-    expect(registryExecution.mock.instances.some((registry) => registry.has('itinerary'))).toBe(true);
-
-    expect(reply).toContain('Day 2');
-    expect(setItineraryCurrentDayMock).toHaveBeenCalledWith('whatsapp:+15550009999', 2);
+    expect(registryExecution).not.toHaveBeenCalled();
+    expect(reply).not.toContain('Day 2');
+    expect(setItineraryCurrentDayMock).not.toHaveBeenCalled();
   });
 
   it('clarifies an edit without a target day instead of reporting an ineffective regeneration', async () => {
@@ -2724,6 +3493,10 @@ describe('webhook hotel search flow', () => {
       itinerary: buildGeneratedItinerary(),
       criteria: { arrivalAirport: 'Colombo', additionalPreferences: 'avoid long drives' },
     }));
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'itinerary_plan', parameters: {},
+      missingFields: ['day', 'section'], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} }, clarificationRequired: true,
+      clarificationQuestion: 'Which day and part of the plan would you like to change?' });
 
     const reply = await processInboundMessage(buildTextMessage('more beach time'), 'corr-itinerary-edit');
 
@@ -2732,7 +3505,7 @@ describe('webhook hotel search flow', () => {
     expect(saveItineraryEditingMock).not.toHaveBeenCalled();
   });
 
-  it('applies a WhatsApp edit through the real edit/session services and exposes it in the recovered website workspace', async () => {
+  it('does not apply a WhatsApp text edit without an operation-bound itinerary action', async () => {
     const actualSessions = await vi.importActual<typeof import('../services/itinerarySessionService.js')>('../services/itinerarySessionService.js');
     const actualWorkspace = await vi.importActual<typeof import('../services/ItineraryWorkspaceService.js')>('../services/ItineraryWorkspaceService.js');
     const store = new FixtureStateStore();
@@ -2746,24 +3519,29 @@ describe('webhook hotel search flow', () => {
     getItinerarySessionMock.mockImplementation((id: string) => sessions.get(id));
     getAuthoritativeItineraryMock.mockImplementation((id: string) => sessions.getAuthoritative(id));
     commitItineraryEditMock.mockImplementation((...args: Parameters<typeof sessions.commitEdit>) => sessions.commitEdit(...args));
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'itinerary_plan', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'clarify', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} }, clarificationRequired: true,
+      clarificationQuestion: 'Please use the itinerary editor to approve this change.' });
     const reply = await processInboundMessage(buildTextMessage('change day 2 afternoon to a quiet beach visit'), 'fixture-edit-command');
-    expect(reply).toContain('prepared your itinerary');
+    expect(reply).toContain('Please use the itinerary editor');
     expect(planItineraryMock).not.toHaveBeenCalled();
-    expect((await sessions.getAuthoritative(user))?.itinerary?.days[1].afternoon).toBe('a quiet beach visit');
+    expect((await sessions.getAuthoritative(user))?.itinerary?.days[1].afternoon).toBe('Temple and lake walk.');
     store.clear();
     const restarted = new actualSessions.ItinerarySessionService(new FixtureStateStore() as any, repository);
     const recovered = await new actualWorkspace.ItineraryWorkspaceService(new FixtureStateStore() as any, restarted).getWorkspace(workspace.shareToken);
-    expect(recovered?.itinerary.days[1].afternoon).toBe('a quiet beach visit');
+    expect(recovered?.itinerary.days[1].afternoon).toBe('Temple and lake walk.');
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
   });
 
-  it('clears itinerary state on reset', async () => {
+  it('preserves itinerary state for the canonical reset transaction', async () => {
     getItinerarySessionMock.mockResolvedValue(buildItinerarySession({
+      id: 'itinerary-reset-workflow', revision: 5, lifecycleStatus: 'active',
       state: 'showing_itinerary',
       itinerary: buildGeneratedItinerary(),
     }));
 
-    const reply = await processInboundMessage(buildTextMessage('reset'), 'corr-itinerary-reset');
+    const { reply } = await processNormalizedInboundMessage(buildTextMessage('reset'), 'corr-itinerary-reset');
 
     expect(reply).toContain('Your saved requests are paused');
     expect(clearItinerarySessionMock).not.toHaveBeenCalled();
@@ -2779,15 +3557,23 @@ describe('webhook hotel search flow', () => {
       bytes: 2048,
       model: 'transcription-test-model',
     });
+    llmDecideMock.mockResolvedValue({ intent: 'itinerary_plan', parameters: {}, missingFields: [],
+      taskTransition: 'continue', suggestedAction: 'none', confidence: 0.98,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'itinerary_plan',
+        source: null, target: { workflow: 'itinerary', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: {} },
+      responseText: 'I can help plan a full trip. What dates are you considering?',
+      followUpQuestion: { text: 'What dates are you considering?', expectedAnswerType: 'date' } });
 
     const result = await processWebhookPayload(buildAudioPayload(), 'corr-itinerary-voice');
 
-    expect(result.reply).toContain('full trip');
-    expect(saveItineraryFormSentMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      'Plan my itinerary',
-      expect.objectContaining({ preferredName: 'Sam' })
-    );
+    expect(result.reply).toContain('What dates are you considering?');
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(saveItineraryAwaitingPreferencesMock).toHaveBeenCalledOnce();
+    expect(planItineraryMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+    expect(saveItineraryFormSentMock).not.toHaveBeenCalled();
   });
 
   it('resumes the saved hotel request without opening a booking form', async () => {
@@ -2810,10 +3596,13 @@ describe('webhook hotel search flow', () => {
       createdAt: '2026-06-01T10:00:00.000Z',
     });
     handleMessageMock.mockResolvedValue({ handled: false });
+    // Profile form completion now returns through the form route's canonical
+    // continuation message. A free-text "done" is not a form submission token.
+    mockGeneralAnswer('I did not receive a new hotel form submission. You can complete the saved request form or tell me what you would like to do next.');
 
     const reply = await processInboundMessage(buildTextMessage('done'), 'corr-webhook-3');
 
-    expect(reply).toContain('Hi Sam, I am Yana');
+    expect(reply).toContain('did not receive a new hotel form submission');
     expect(reply).not.toContain('/forms/hotel/');
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
     expect(consumeProfileGateRequestMock).toHaveBeenCalledWith('whatsapp:+15550009999');
@@ -2831,11 +3620,11 @@ describe('webhook hotel search flow', () => {
       nextOffset: 0,
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
+    mockGeneralAnswer('Thanks. I still need the hotel form details before I can continue.');
 
     const reply = await processInboundMessage(buildTextMessage('done'), 'corr-webhook-profile-only');
 
-    expect(reply).toContain('Hi Sam, I am Yana');
-    expect(reply).toContain('Thank you for the information');
+    expect(reply).toContain('still need the hotel form details');
     expect(reply).not.toContain("I've gathered the following details");
     expect(reply).not.toContain('Destination: Not provided');
     expect(saveSearchingMock).not.toHaveBeenCalled();
@@ -2860,32 +3649,20 @@ describe('webhook hotel search flow', () => {
       form: hotelForm,
       createdAt: new Date('2026-06-01T10:00:00.000Z'),
     });
+    mockGeneralAnswer('I found a saved hotel request, but I will not start a search from the word done alone. Would you like me to search with those details?');
 
     const reply = await processInboundMessage(buildTextMessage('done'), 'corr-webhook-4');
 
-    expect(reply).toContain("I've gathered the following details from your search form");
-    expect(reply).toContain('Destination: Galle Fort');
-    expect(reply).toContain('Rooms: 1');
-    expect(reply).toContain('Budget Per Night: USD 120');
-    expect(saveAwaitingPreferencesMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({
-        location: 'Galle Fort',
-        checkinDate: '2026-06-12',
-        checkoutDate: '2026-06-15',
-        guests: 2,
-        budgetPerNight: {
-          amount: 120,
-          currency: 'USD',
-        },
-      })
-    );
+    expect(reply).toContain('will not start a search from the word done alone');
+    expect(saveAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(saveSearchingMock).not.toHaveBeenCalled();
     expect(handleCompletedIntakeMock).not.toHaveBeenCalled();
   });
 
-  it('acknowledges extra preferences immediately and searches in the background', async () => {
+  it('records hotel preferences but waits for explicit permission before searching', async () => {
     const registryExecution = vi.spyOn(WorkflowExecutorRegistry.prototype, 'execute');
     getHotelSearchSessionMock.mockResolvedValue({
+      id: 'hotel-preference-only', revision: 4, lifecycleStatus: 'active',
       userId: 'whatsapp:+15550009999',
       stage: 'awaiting_preferences',
       criteria: {
@@ -2908,58 +3685,34 @@ describe('webhook hotel search flow', () => {
         results: [{ id: 'place-1', name: 'Hotel 1', googleMapsUri: 'https://maps.google.com/?cid=1' }, { name: 'Hotel 2' }, { name: 'Hotel 3' }, { name: 'Hotel 4' }],
       },
     });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'hotel_search',
+      parameters: { additionalPreferences: 'beachfront with pool and ocean view' },
+      fieldUpdates: { additionalPreferences: 'beachfront with pool and ocean view' },
+      missingFields: [], taskTransition: 'continue', suggestedAction: 'none', confidence: 0.97,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'hotel_search',
+        source: { workflow: 'hotel', id: 'hotel-preference-only', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'hotel', id: 'hotel-preference-only', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        criteria: { additionalPreferences: 'beachfront with pool and ocean view' } },
+      responseText: 'I have noted the beachfront and pool preference. Would you like me to search these options now?' });
 
     const reply = await processInboundMessage(
       buildTextMessage('I want beachfront with pool and ocean view'),
       'corr-webhook-5'
     );
 
-    expect(reply).toContain('Let me check on that and get back to you');
-    expect(registryExecution.mock.instances.some((registry) => registry.has('hotel'))).toBe(true);
-    expect(saveSearchingMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({
-        location: 'Galle Fort',
-        additionalPreferences: 'I want beachfront with pool and ocean view',
-      })
-    );
-
-    await vi.waitFor(() => {
-      expect(handleBrowseSearchMock).toHaveBeenCalled();
-    });
-    expect(handleBrowseSearchMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        location: 'Galle Fort',
-        additionalPreferences: 'I want beachfront with pool and ocean view',
-      }),
-      expect.objectContaining({
-        correlationId: 'corr-webhook-5',
-        sessionId: 'whatsapp:+15550009999',
-      })
-    );
-    await vi.waitFor(() => {
-      expect(saveResultsMock).toHaveBeenCalledWith(
-        'whatsapp:+15550009999',
-        expect.objectContaining({
-          additionalPreferences: 'I want beachfront with pool and ocean view',
-        }),
-        expect.arrayContaining([expect.objectContaining({ name: 'Hotel 1' })]),
-        3
-      );
-      expect(sendWhatsAppMessagesMock).toHaveBeenCalledWith(
-        'whatsapp:+15550009999',
-        expect.arrayContaining([
-          expect.objectContaining({ body: expect.stringContaining('I found these hotel matches') }),
-          expect.objectContaining({ body: expect.stringContaining('Why Yana picked it:') }),
-        ]),
-        expect.objectContaining({ voice: undefined, from: 'whatsapp:+15550000000' })
-      );
-      expect(JSON.stringify(sendWhatsAppMessagesMock.mock.calls)).not.toContain('maps.google.com');
-      expect(JSON.stringify(sendWhatsAppMessagesMock.mock.calls)).not.toContain('/places/smart/');
-    });
+    expect(reply).toContain('noted the beachfront and pool preference');
+    expect(reply).toContain('search these options now');
+    expect(applyHotelCriteriaPatchMock).toHaveBeenCalledWith('whatsapp:+15550009999', 4,
+      expect.objectContaining({ additionalPreferences: 'beachfront with pool and ocean view' }));
+    expect(saveSearchingMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+    expect(saveResultsMock).not.toHaveBeenCalled();
+    expect(sendWhatsAppMessagesMock).not.toHaveBeenCalled();
+    expect(registryExecution).not.toHaveBeenCalled();
   });
 
-  it('does not treat done as an extra hotel preference after form confirmation', async () => {
+  it('clarifies an unbound done instead of inferring hotel preferences or starting a search', async () => {
     getHotelSearchSessionMock.mockResolvedValue({
       userId: 'whatsapp:+15550009999',
       stage: 'awaiting_preferences',
@@ -2975,20 +3728,20 @@ describe('webhook hotel search flow', () => {
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
 
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.94,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Would you like me to search for hotels with those details, or change something first?',
+      followUpQuestion: { text: 'Would you like me to search for hotels with those details, or change something first?', expectedAnswerType: 'confirmation' } });
     const reply = await processInboundMessage(buildTextMessage('done'), 'corr-webhook-18');
 
-    expect(reply).toContain("I've gathered the following details");
-    expect(reply).toContain('Destination: Colombo 03');
-    expect(reply).toContain('Reply with your preferences');
+    expect(reply).toContain('search for hotels with those details, or change something first');
     expect(saveSearchingMock).not.toHaveBeenCalled();
     expect(handleBrowseSearchMock).not.toHaveBeenCalled();
   });
 
-  it('returns hotel results in the same response when async Twilio outbound is unavailable', async () => {
-    twilioOutboundConfiguredMock.mockReturnValue(false);
-    sendWhatsAppTextMock.mockResolvedValue(false);
-    sendWhatsAppReplyMock.mockResolvedValue(false);
+  it('records a hotel preference without searching until the traveller explicitly asks for options', async () => {
     getHotelSearchSessionMock.mockResolvedValue({
+      id: 'hotel-beachfront-preference', revision: 2, lifecycleStatus: 'active',
       userId: 'whatsapp:+15550009999',
       stage: 'awaiting_preferences',
       criteria: {
@@ -3002,39 +3755,25 @@ describe('webhook hotel search flow', () => {
       nextOffset: 0,
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
-    handleBrowseSearchMock.mockResolvedValue({
-      status: 'browse_results',
-      criteria: {},
-      reply: 'Top 3 Google Places hotels',
-      browseResponse: {
-        provider: 'google_places',
-        results: [{ name: 'Hotel 1' }, { name: 'Hotel 2' }, { name: 'Hotel 3' }, { name: 'Hotel 4' }],
-      },
-    });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'hotel_search',
+      parameters: { additionalPreferences: 'beachfront' }, fieldUpdates: { additionalPreferences: 'beachfront' },
+      missingFields: [], taskTransition: 'continue', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'hotel_search',
+        source: { workflow: 'hotel', id: 'hotel-beachfront-preference', expectedRevision: 2, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'hotel', id: 'hotel-beachfront-preference', expectedRevision: 2, expectedLifecycleStatus: 'active' },
+        criteria: { additionalPreferences: 'beachfront' } },
+      responseText: 'I have noted beachfront as your preference. Would you like me to search these options now?' });
 
     const reply = await processInboundMessage(buildTextMessage('I want beachfront'), 'corr-webhook-15');
 
-    expect(reply).toBe('Top 3 Google Places hotels');
+    expect(reply).toContain('noted beachfront as your preference');
+    expect(reply).toContain('search these options now');
     expectNoInternalPresentationTerms(reply);
-    expect(reply).not.toContain('reply "status"');
-    expect(handleBrowseSearchMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        location: 'Galle Fort',
-        additionalPreferences: 'I want beachfront',
-      }),
-      expect.objectContaining({
-        correlationId: 'corr-webhook-15',
-        sessionId: 'whatsapp:+15550009999',
-      })
-    );
-    expect(saveResultsMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({
-        additionalPreferences: 'I want beachfront',
-      }),
-      expect.arrayContaining([expect.objectContaining({ name: 'Hotel 1' })]),
-      3
-    );
+    expect(applyHotelCriteriaPatchMock).toHaveBeenCalledWith('whatsapp:+15550009999', 2,
+      expect.objectContaining({ additionalPreferences: 'beachfront' }));
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+    expect(saveResultsMock).not.toHaveBeenCalled();
     expect(sendWhatsAppTextMock).not.toHaveBeenCalled();
     expect(sendWhatsAppReplyMock).not.toHaveBeenCalled();
   });
@@ -3048,6 +3787,10 @@ describe('webhook hotel search flow', () => {
       nextOffset: 0,
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'I am still checking the hotel options and will share them as soon as they are ready.' });
 
     const reply = await processInboundMessage(buildTextMessage('?'), 'corr-webhook-8');
 
@@ -3093,7 +3836,7 @@ describe('webhook hotel search flow', () => {
     );
   });
 
-  it('transcribes a voice note and routes restart my hotel booking through the same pipeline', async () => {
+  it('transcribes a hotel restart request but preserves existing results without an authorized transition', async () => {
     process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
     transcribeMock.mockResolvedValue({
       transcript: 'restart my hotel booking',
@@ -3109,6 +3852,7 @@ describe('webhook hotel search flow', () => {
       nextOffset: 3,
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
+    mockGeneralAnswer('Would you like me to replace the existing hotel results with a new search?');
 
     const result = await processWebhookPayload(
       buildAudioPayload('https://api.twilio.com/2010-04-01/Accounts/AC/Messages/SM/Media/ME'),
@@ -3121,9 +3865,9 @@ describe('webhook hotel search flow', () => {
       body: 'restart my hotel booking',
     });
     expect(result.reply).toContain('I heard: "restart my hotel booking"');
-    expect(result.reply).toContain('start a fresh hotel search');
-    expect(result.reply).toContain('https://forms.yana.example/forms/hotel/');
-    expect(clearHotelSearchSessionMock).toHaveBeenCalledWith('whatsapp:+15550009999');
+    expect(result.reply).toContain('replace the existing hotel results');
+    expect(clearHotelSearchSessionMock).not.toHaveBeenCalled();
+    expect(saveHotelFormSentMock).not.toHaveBeenCalled();
     expect(buildBrowseResultsPageReplyMock).not.toHaveBeenCalled();
   });
 
@@ -3236,7 +3980,7 @@ describe('webhook hotel search flow', () => {
     expect(result.reply).toContain('too large');
   });
 
-  it('starts a fresh hotel form instead of replaying old results for a natural restart request', async () => {
+  it('does not restart a hotel workflow from free text without an authorized transition', async () => {
     process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
     getHotelSearchSessionMock.mockResolvedValue({
       userId: 'whatsapp:+15550009999',
@@ -3250,24 +3994,19 @@ describe('webhook hotel search flow', () => {
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
 
+    mockGeneralAnswer('I can help start a new hotel search. Please confirm that you want to replace the current results first.');
     const reply = await processInboundMessage(
       buildTextMessage('i want to restart my hotel booking'),
       'corr-webhook-19'
     );
 
-    expect(reply).toContain('start a fresh hotel search');
-    expect(reply).toContain('Please complete this quick hotel request form');
-    expect(reply).toContain('https://forms.yana.example/forms/hotel/');
-    expect(clearHotelSearchSessionMock).toHaveBeenCalledWith('whatsapp:+15550009999');
-    expect(saveHotelFormSentMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      'i want to restart my hotel booking',
-      expect.objectContaining({ preferredName: 'Sam' })
-    );
+    expect(reply).toContain('confirm that you want to replace the current results');
+    expect(clearHotelSearchSessionMock).not.toHaveBeenCalled();
+    expect(saveHotelFormSentMock).not.toHaveBeenCalled();
     expect(buildBrowseResultsPageReplyMock).not.toHaveBeenCalled();
   });
 
-  it('starts a new hotel discovery when a request arrives during old results', async () => {
+  it('preserves old hotel results until a new destination transition is authorized', async () => {
     process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
     getHotelSearchSessionMock.mockResolvedValue({
       userId: 'whatsapp:+15550009999',
@@ -3278,19 +4017,20 @@ describe('webhook hotel search flow', () => {
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
 
+    mockGeneralAnswer('I can look for stays around Kandy. Would you like to replace the Colombo results with a new search?');
     const reply = await processInboundMessage(
       buildTextMessage('i need a hotel in Kandy now'),
       'corr-webhook-20'
     );
 
-    expect(reply).toContain('stays around Kandy');
+    expect(reply).toContain('replace the Colombo results');
     expect(reply).not.toContain('/forms/hotel/');
-    expect(clearHotelSearchSessionMock).toHaveBeenCalledWith('whatsapp:+15550009999');
+    expect(clearHotelSearchSessionMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
     expect(buildBrowseResultsPageReplyMock).not.toHaveBeenCalled();
   });
 
-  it('can use the LLM router signal to switch away from stale hotel results', async () => {
+  it('does not switch away from stale hotel results on an unbound router signal', async () => {
     process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
     getHotelSearchSessionMock.mockResolvedValue({
       userId: 'whatsapp:+15550009999',
@@ -3300,13 +4040,9 @@ describe('webhook hotel search flow', () => {
       nextOffset: 3,
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
-    llmDecideMock.mockResolvedValue({
-      intent: 'search_hotels',
-      parameters: { location: 'Kandy' },
-      missingFields: ['checkin_date', 'checkout_date'],
-      suggestedAction: 'ask_missing',
-      confidence: 0.88,
-    });
+    llmDecideMock.mockResolvedValue({ intent: 'search_hotels', parameters: { location: 'Kandy' },
+      missingFields: ['checkin_date', 'checkout_date'], suggestedAction: 'ask_missing', confidence: 0.88,
+      responseText: 'Would you like to replace the current hotel results with a Kandy search?' });
 
     const reply = await processInboundMessage(
       buildTextMessage('actually lets do Kandy instead'),
@@ -3323,7 +4059,7 @@ describe('webhook hotel search flow', () => {
         }),
       }), expect.stringContaining('Your AI Navigation Agent')
     );
-    expect(clearHotelSearchSessionMock).toHaveBeenCalledWith('whatsapp:+15550009999');
+    expect(clearHotelSearchSessionMock).not.toHaveBeenCalled();
     expect(buildBrowseResultsPageReplyMock).not.toHaveBeenCalled();
   });
 
@@ -3339,7 +4075,7 @@ describe('webhook hotel search flow', () => {
 
     const reply = await processInboundMessage(buildTextMessage('help me plan'), 'corr-webhook-style-1');
 
-    expect(reply).toContain('travel');
+    expect(reply).toMatch(/clarify|could you/i);
     expect(reply).not.toContain('/forms/hotel/');
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
     expectNoInternalPresentationTerms(reply);
@@ -3361,7 +4097,7 @@ describe('webhook hotel search flow', () => {
       'corr-webhook-style-2'
     );
 
-    expect(reply).toContain('travel');
+    expect(reply).toMatch(/clarify|could you/i);
     expectNoInternalPresentationTerms(reply);
     expect(reply).not.toContain('I understood this as');
   });
@@ -3369,11 +4105,16 @@ describe('webhook hotel search flow', () => {
   it('does not return hotel-only language for a broad Sri Lanka trip planning request', async () => {
     handleMessageMock.mockResolvedValue({ handled: false });
     llmDecideMock.mockResolvedValue({
+      contractVersion: '2.0',
       intent: 'general_inquiry',
       parameters: { destination: 'Sri Lanka' },
       missingFields: [],
-      suggestedAction: 'clarify',
-      confidence: 0.81,
+      taskTransition: 'none',
+      suggestedAction: 'ask_missing',
+      confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'I can help you explore Sri Lanka. What would you like to plan first?',
+      followUpQuestion: { text: 'What would you like to plan first?', expectedAnswerType: 'detail' },
     });
 
     const reply = await processInboundMessage(
@@ -3381,15 +4122,11 @@ describe('webhook hotel search flow', () => {
       'corr-webhook-style-6'
     );
 
-    expect(reply).toContain('full trip');
-    expect(reply).toContain('/forms/itinerary/');
-    expect(saveItineraryFormSentMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      'I want to plan my trip in Sri Lanka',
-      expect.objectContaining({ preferredName: 'Sam' })
-    );
-    expect(reply).not.toContain('Which area are you thinking of');
-    expect(reply).not.toContain('your hotel search');
+    expect(reply).toContain('What would you like to plan first?');
+    expect(reply).not.toContain('/forms/itinerary/');
+    expect(saveItineraryFormSentMock).not.toHaveBeenCalled();
+    expect(saveItineraryAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(planItineraryMock).not.toHaveBeenCalled();
     expectNoInternalPresentationTerms(reply);
   });
 
@@ -3429,17 +4166,19 @@ describe('webhook hotel search flow', () => {
   });
 
   it('uses the primary interpretation response for a general inquiry', async () => {
-    handleMessageMock.mockResolvedValue({ handled: false });
     llmDecideMock.mockResolvedValue({
+      contractVersion: '2.0',
       responseText: 'I can help with things to do or excursions, a hotel, restaurants, transport, or local recommendations.',
       intent: 'general_inquiry',
       parameters: {},
       missingFields: [],
-      suggestedAction: 'execute_tool',
-      confidence: 0.84,
+      taskTransition: 'none',
+      suggestedAction: 'none',
+      confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
     });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('what else can you do?'),
       'corr-webhook-style-3'
     );
@@ -3452,17 +4191,19 @@ describe('webhook hotel search flow', () => {
   });
 
   it('uses the safe clarification fallback when the primary model is uncertain', async () => {
-    handleMessageMock.mockResolvedValue({ handled: false });
     llmDecideMock.mockResolvedValue({
+      contractVersion: '2.0',
       responseText: 'Are you looking for things to do or excursions, a hotel, restaurants, transport, a full trip plan, or local recommendations?',
-      intent: 'unclear',
+      intent: 'general_inquiry',
       parameters: {},
       missingFields: [],
-      suggestedAction: 'clarify',
-      confidence: 0.32,
+      taskTransition: 'none',
+      suggestedAction: 'none',
+      confidence: 0.92,
+      proposedAction: { name: 'none', arguments: {} },
     });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('I’m coming to Colombo tomorrow, what can I do?'),
       'corr-webhook-style-4'
     );
@@ -3471,17 +4212,17 @@ describe('webhook hotel search flow', () => {
     expect(reply).toContain('a hotel, restaurants, transport');
     expect(reply).toContain('full trip plan, or local recommendations');
     expect(llmDecideMock).toHaveBeenCalledWith(expect.objectContaining({
-      availableSchemas: ['general_inquiry'],
+      availableSchemas: ['search_hotels', 'search_restaurants', 'search_excursions',
+        'search_transport', 'plan_itinerary', 'general_inquiry'],
     }), expect.stringContaining('Your AI Navigation Agent'));
     expectNoInternalPresentationTerms(reply);
     expect(reply).not.toContain('unclear');
   });
 
   it('reports a temporary interpretation failure without restarting intake', async () => {
-    handleMessageMock.mockResolvedValue({ handled: false });
     llmDecideMock.mockRejectedValue(new LLMServiceError('provider unavailable', 'UNAVAILABLE', true));
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('I’m arriving in Galle tomorrow, what can I do?'),
       'corr-webhook-llm-unavailable-clarify'
     );
@@ -3495,16 +4236,52 @@ describe('webhook hotel search flow', () => {
 
   it('does not retry or route a canonical semantic failure through a vertical fallback', async () => {
     handleMessageMock.mockResolvedValue({ handled: true, criteria: { location: 'Galle' } });
-    const reply = await processInboundMessage(
+    llmDecideMock.mockRejectedValue(new LLMServiceError('malformed semantic output', 'PARSE_ERROR', false));
+    const reply = await processCanonicalReply(
       buildTextMessage('hotel in Galle'),
-      'corr-canonical-semantic-failure',
-      { semanticFailure: { category: 'invalid_model_proposal', code: 'PARSE_ERROR', retryable: false } }
+      'corr-canonical-semantic-failure'
     );
 
     expect(reply).toContain("couldn't process that just now");
-    expect(llmDecideMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
     expect(handleMessageMock).not.toHaveBeenCalled();
     expect(reply).not.toContain('/forms/');
+  });
+
+  it('tells the traveller how long to wait after a bounded provider rate limit', async () => {
+    llmDecideMock.mockRejectedValue(new LLMServiceError('provider rate limited', 'PROVIDER_RATE_LIMITED', true,
+      { retryAfterMs: 22_000 }));
+    const reply = await processCanonicalReply(
+      buildTextMessage('For 6 December, can you make a day plan?'),
+      'corr-canonical-rate-limit'
+    );
+
+    expect(reply).toContain('service is busy');
+    expect(reply).toContain('conversation details are being kept');
+    expect(reply).toContain('about 22 seconds');
+    expect(reply).not.toContain('Groq');
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(handleMessageMock).not.toHaveBeenCalled();
+  });
+
+  it('returns the safe welcome for a canonical greeting when interpretation fails', async () => {
+    initConversationControlPlane(new ConversationControlPlane());
+    llmDecideMock.mockRejectedValue(Object.assign(
+      new LLMServiceError('provider rate limited'),
+      { code: 'PROVIDER_RATE_LIMITED', retryable: true },
+    ));
+    const result = await processNormalizedInboundMessage(
+      buildTextMessage('hi'), 'corr-greeting-model-failure'
+    );
+
+    expect(result.reply).toContain('I am Yana, your personal travel concierge.');
+    expect(result.reply).toContain('Tell me what you have in mind.');
+    expect(result.reply).not.toContain("couldn't process that just now");
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(handleMessageMock).not.toHaveBeenCalled();
+    expect(saveHotelFormSentMock).not.toHaveBeenCalled();
+    expect(saveRestaurantFormSentMock).not.toHaveBeenCalled();
+    expect(saveExcursionFormSentMock).not.toHaveBeenCalled();
   });
 
   it.each(['hotel', 'general'])('delivers the core prompt from the %s webhook LLM path to HTTP', async (flow) => {
@@ -3534,7 +4311,7 @@ describe('webhook hotel search flow', () => {
     }));
     llmDecideMock.mockImplementation((...args: Parameters<typeof service.decide>) => service.decide(...args));
     try {
-      const response = await processInboundMessage(buildTextMessage(message), `fixture-prompt-${flow}`);
+      const response = await processCanonicalReply(buildTextMessage(message), `fixture-prompt-${flow}`);
       expect(requests).toHaveLength(1);
       expect(requests[0].messages.map((entry) => entry.role)).toEqual(['system', 'user']);
       expect(requests[0].messages[0].content).toContain('Your AI Navigation Agent');
@@ -3558,47 +4335,37 @@ describe('webhook hotel search flow', () => {
     }
   });
 
-  it('uses the ConversationManager trip-planning template in the webhook path', async () => {
-    handleMessageMock.mockResolvedValue({ handled: false });
-    llmDecideMock.mockResolvedValue({
-      intent: 'general_inquiry',
-      parameters: { duration: 'one week' },
-      missingFields: [],
-      suggestedAction: 'clarify',
-      confidence: 0.82,
-    });
+  it('answers broad trip-planning questions through canonical Explore without opening a form', async () => {
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry',
+      parameters: { duration: 'one week' }, missingFields: [], taskTransition: 'none',
+      suggestedAction: 'none', confidence: 0.96, proposedAction: { name: 'none', arguments: {} },
+      responseText: 'I can help shape your full trip around your dates, interests and preferred pace. What would you like to explore first?' });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('I want to plan my trip in Sri Lanka'),
       'corr-webhook-style-5'
     );
 
     expect(reply).toContain('full trip');
-    expect(reply).toContain('/forms/itinerary/');
-    expect(saveItineraryFormSentMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      'I want to plan my trip in Sri Lanka',
-      expect.objectContaining({ preferredName: 'Sam' })
-    );
+    expect(reply).not.toContain('/forms/itinerary/');
+    expect(saveItineraryFormSentMock).not.toHaveBeenCalled();
+    expect(saveItineraryAwaitingPreferencesMock).not.toHaveBeenCalled();
     expectNoInternalPresentationTerms(reply);
   });
 
   it('keeps a one-week trip request conversational when the model asks for clarification', async () => {
-    handleMessageMock.mockResolvedValue({ handled: false });
-    llmDecideMock.mockResolvedValue({
-      intent: 'general_inquiry',
-      parameters: { duration: '1 week', destination: 'Sri Lanka' },
-      missingFields: [],
-      suggestedAction: 'clarify',
-      confidence: 0.86,
-    });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry',
+      parameters: { duration: '1 week', destination: 'Sri Lanka' }, missingFields: [],
+      taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'A one-week trip can combine a few regions at a comfortable pace. Which places interest you most?' });
 
-    const reply = await processInboundMessage(
+    const reply = await processCanonicalReply(
       buildTextMessage('I need to plan my trip in Sri Lanka, I will be here for 1 week'),
       'corr-webhook-style-7'
     );
 
-    expect(reply).toContain('full trip');
+    expect(reply).toContain('one-week trip');
     expect(reply).not.toContain('/forms/itinerary/');
     expect(saveItineraryFormSentMock).not.toHaveBeenCalled();
     expect(reply).not.toContain('Which area are you thinking of');
@@ -3606,7 +4373,7 @@ describe('webhook hotel search flow', () => {
     expectNoInternalPresentationTerms(reply);
   });
 
-  it('returns details for a hotel from the latest displayed batch', async () => {
+  it('does not reveal hotel details from an unbound numeric text action', async () => {
     getHotelSearchSessionMock.mockResolvedValue({
       userId: 'whatsapp:+15550009999',
       whatsappUserId: 'whatsapp:+15550009999',
@@ -3630,16 +4397,19 @@ describe('webhook hotel search flow', () => {
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
 
-    const reply = await processInboundMessage(buildTextMessage('details 1'), 'corr-webhook-16');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Which hotel would you like details about? Please select it from the displayed options.' });
+    const reply = await processCanonicalReply(buildTextMessage('details 1'), 'corr-webhook-16');
 
-    expect(reply).toContain('Hotel 1');
-    expect(reply).toContain('Rating: 4.5/5');
-    expect(reply).toContain('Listing details: Google Maps');
-    expect(reply).toContain('book 1');
-    expect(reply).not.toContain('maps.google.com');
+    expect(reply).toContain('Which hotel would you like details about?');
+    expect(reply).not.toContain('Hotel 1');
+    expect(selectHotelMock).not.toHaveBeenCalled();
+    expect(handleBookingCheckMock).not.toHaveBeenCalled();
   });
 
-  it('saves hotel selection and runs the live booking-stage provider check', async () => {
+  it('does not run a hotel booking-stage check from unbound numeric text', async () => {
     getHotelSearchSessionMock.mockResolvedValue({
       userId: 'whatsapp:+15550009999',
       whatsappUserId: 'whatsapp:+15550009999',
@@ -3660,21 +4430,18 @@ describe('webhook hotel search flow', () => {
       selectedAt: '2026-06-01T10:00:00.000Z',
     });
 
-    const reply = await processInboundMessage(buildTextMessage('book 1'), 'corr-webhook-17');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Which hotel would you like to continue with? Please select it from the displayed options.' });
+    const reply = await processCanonicalReply(buildTextMessage('book 1'), 'corr-webhook-17');
 
-    expect(selectHotelMock).toHaveBeenCalledWith('whatsapp:+15550009999', 1);
-    expect(handleBookingCheckMock).toHaveBeenCalledWith(
-      { location: 'Galle Fort' },
-      { id: 'place-1', name: 'Hotel 1' },
-      expect.objectContaining({ correlationId: 'corr-webhook-17' })
-    );
-    expect(reply).toContain('I rechecked Hotel 1');
-    expect(reply).toContain('No reservation has been made');
-    expect(markHandoffConsentPendingMock).toHaveBeenCalledWith('whatsapp:+15550009999');
-    expect(reply).toContain('yes, connect me');
+    expect(reply).toContain('Which hotel would you like to continue with?');
+    expect(selectHotelMock).not.toHaveBeenCalled();
+    expect(handleBookingCheckMock).not.toHaveBeenCalled();
+    expect(markHandoffConsentPendingMock).not.toHaveBeenCalled();
   });
 
-  it('keeps an uncovered hotel request within YANA without sharing direct contact links', async () => {
+  it('does not create a sourcing request from unbound numeric hotel text', async () => {
     const hotel = { id: 'place-1', googlePlaceId: 'place-1', name: 'Hotel 1', googleMapsUri: 'https://maps.google.com/?cid=1' };
     getHotelSearchSessionMock.mockResolvedValue({
       userId: 'whatsapp:+15550009999', whatsappUserId: 'whatsapp:+15550009999',
@@ -3688,19 +4455,19 @@ describe('webhook hotel search flow', () => {
       selectedHotelId: 'place-1', selectedHotelSnapshot: hotel,
       selectedFromBatchIndex: 0, selectedDisplayNumber: 1, selectedAt: '2026-10-18T10:00:00.000Z',
     });
-    handleBookingCheckMock.mockResolvedValue({ status: 'provider_not_connected', reply: 'No supplier match' });
-    const reply = await processInboundMessage(buildTextMessage('book 1'), 'corr-hotel-direct-fallback');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Please select the hotel you mean from the options.' });
+    const reply = await processCanonicalReply(buildTextMessage('book 1'), 'corr-hotel-direct-fallback');
 
-    expect(reply).toContain('yes, source it');
-    expect(reply).toContain('final quote');
-    expect(reply).not.toMatch(/https?:\/\/|\+94 11/);
-    expect(markSourcingConsentPendingMock).toHaveBeenCalledWith('whatsapp:+15550009999');
-    expect(saveResultsMock).not.toHaveBeenCalled();
-    expect(issueRecheckReceiptMock).not.toHaveBeenCalled();
-    expect(markHandoffConsentPendingMock).not.toHaveBeenCalled();
+    expect(reply).toContain('Please select the hotel');
+    expect(selectHotelMock).not.toHaveBeenCalled();
+    expect(handleBookingCheckMock).not.toHaveBeenCalled();
+    expect(markSourcingConsentPendingMock).not.toHaveBeenCalled();
+    expect(saveServiceRequestMock).not.toHaveBeenCalled();
   });
 
-  it('saves a consented sourcing request with the selected hotel and stay details', async () => {
+  it('does not save hotel sourcing from text consent without a CORE-authorized operation', async () => {
     const selectedHotel = {
       selectedHotelId: 'place-1', selectedHotelSnapshot: { id: 'place-1', googlePlaceId: 'place-1', name: 'Hotel 1' },
       selectedFromBatchIndex: 0, selectedDisplayNumber: 1, selectedAt: '2026-10-18T10:00:00.000Z',
@@ -3711,19 +4478,16 @@ describe('webhook hotel search flow', () => {
       criteria: { location: 'Galle Fort', checkinDate: '2026-11-10', checkoutDate: '2026-11-12', guests: 2 },
       selectedHotel,
     });
+    mockGeneralAnswer('I understand you want to proceed. I have not saved a sourcing request until the action is authorized.');
 
     const reply = await processInboundMessage(buildTextMessage('yes, source it'), 'corr-yana-sourcing');
 
-    expect(saveServiceRequestMock).toHaveBeenCalledWith('whatsapp:+15550009999', 'hotel',
-      expect.objectContaining({ preferredHotelName: 'Hotel 1', preferredGooglePlaceId: 'place-1',
-        checkIn: '2026-11-10', checkOut: '2026-11-12', sourcingStatus: 'awaiting_quote' }));
-    expect(markSourcingRequestSavedMock).toHaveBeenCalledWith('whatsapp:+15550009999', 'yana-sourcing-request-1');
-    expect(reply).toContain('saved your request');
-    expect(reply).toContain('No reservation or payment');
-    expect(reply).not.toMatch(/https?:\/\/|\+94 11/);
+    expect(saveServiceRequestMock).not.toHaveBeenCalled();
+    expect(markSourcingRequestSavedMock).not.toHaveBeenCalled();
+    expect(reply).toContain('not saved a sourcing request');
   });
 
-  it('does not create a duplicate sourcing lead after a session-save retry', async () => {
+  it('does not create a sourcing lead from a retry without a CORE-authorized operation', async () => {
     const selectedHotel = {
       selectedHotelId: 'place-1', selectedHotelSnapshot: { id: 'place-1', name: 'Hotel 1' },
       selectedFromBatchIndex: 0, selectedDisplayNumber: 1, selectedAt: '2026-10-18T10:00:00.000Z',
@@ -3739,32 +4503,33 @@ describe('webhook hotel search flow', () => {
       form: { preferredHotelName: 'Hotel 1', destination: 'Galle Fort', checkIn: '2026-11-10', checkOut: '2026-11-12',
         adults: 2, rooms: 1, budget: 'Not specified', sourcingStatus: 'awaiting_quote' },
     });
+    mockGeneralAnswer('I found a saved request, but this reply did not authorize another sourcing operation.');
 
     const reply = await processInboundMessage(buildTextMessage('yes, source it'), 'corr-yana-sourcing-retry');
 
     expect(saveServiceRequestMock).not.toHaveBeenCalled();
-    expect(markSourcingRequestSavedMock).toHaveBeenCalledWith('whatsapp:+15550009999', 'existing-sourcing-request');
-    expect(reply).toContain('saved your request');
+    expect(markSourcingRequestSavedMock).not.toHaveBeenCalled();
+    expect(reply).toContain('did not authorize another sourcing operation');
   });
 
-  it('returns to YANA hotel options when sourcing consent is declined', async () => {
+  it('does not mutate hotel sourcing state on a decline without the canonical consent transition', async () => {
     getHotelSearchSessionMock.mockResolvedValue({
       userId: 'whatsapp:+15550009999', whatsappUserId: 'whatsapp:+15550009999',
       stage: 'booking_provider_pending', state: 'booking_provider_pending', pendingSourcingConsent: true,
       criteria: { location: 'Galle Fort' }, results: [{ id: 'place-1', name: 'Hotel 1' }], nextOffset: 1,
       selectedHotel: { selectedHotelId: 'place-1', selectedHotelSnapshot: { id: 'place-1', name: 'Hotel 1' } },
     });
+    mockGeneralAnswer('Understood. I will not save a sourcing request.');
 
     const reply = await processInboundMessage(buildTextMessage('no'), 'corr-yana-sourcing-decline');
 
-    expect(clearSourcingConsentPendingMock).toHaveBeenCalledWith('whatsapp:+15550009999');
-    expect(saveResultsMock).toHaveBeenCalledWith('whatsapp:+15550009999',
-      expect.objectContaining({ location: 'Galle Fort' }), expect.arrayContaining([{ id: 'place-1', name: 'Hotel 1' }]), 1);
+    expect(clearSourcingConsentPendingMock).not.toHaveBeenCalled();
+    expect(saveResultsMock).not.toHaveBeenCalled();
     expect(saveServiceRequestMock).not.toHaveBeenCalled();
-    expect(reply).toContain('another YANA option');
+    expect(reply).toContain('will not save a sourcing request');
   });
 
-  it('requires explicit follow-up consent before creating a durable human handoff', async () => {
+  it('does not pause or create a handoff without a CORE-authorized consent operation', async () => {
     const selectedHotel = {
       selectedHotelId: 'place-1', selectedHotelSnapshot: { id: 'place-1', name: 'Hotel 1' },
       selectedFromBatchIndex: 0, selectedDisplayNumber: 1, selectedAt: '2026-06-01T10:00:00.000Z',
@@ -3776,19 +4541,18 @@ describe('webhook hotel search flow', () => {
       selectedHotel,
     });
 
+    mockGeneralAnswer('Would you like to share your stay details with a human concierge, or keep them here?');
     const unclear = await processInboundMessage(buildTextMessage('maybe later'), 'corr-consent-1');
-    expect(unclear).toContain('paused your current request');
-    expect(pauseHotelOutboundMock).toHaveBeenCalledWith('whatsapp:+15550009999');
+    expect(unclear).toContain('human concierge');
+    expect(pauseHotelOutboundMock).not.toHaveBeenCalled();
     expect(requestHotelHandoffMock).not.toHaveBeenCalled();
 
     const accepted = await processInboundMessage(buildTextMessage('yes, connect me'), 'corr-consent-2');
-    expect(accepted).toContain('concierge queue');
-    expect(requestHotelHandoffMock).toHaveBeenCalledWith(expect.objectContaining({
-      whatsappUserId: 'whatsapp:+15550009999', travelerConsented: true, selectedHotel,
-    }));
+    expect(accepted).toContain('human concierge');
+    expect(requestHotelHandoffMock).not.toHaveBeenCalled();
   });
 
-  it('replays ready results when async outbound did not deliver them', async () => {
+  it('answers a status check conversationally instead of replaying results unprompted', async () => {
     const results = [
       { name: 'Hotel 1' },
       { name: 'Hotel 2' },
@@ -3804,25 +4568,21 @@ describe('webhook hotel search flow', () => {
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
     buildBrowseResultsPageReplyMock.mockReturnValue('First page replay');
+    mockGeneralAnswer('Your hotel options are ready. Would you like me to show them?');
 
     const reply = await processInboundMessage(buildTextMessage('Anything yet ?'), 'corr-webhook-9');
 
-    expect(reply).toBe('First page replay');
-    expect(buildBrowseResultsPageReplyMock).toHaveBeenCalledWith(
-      { location: 'Galle Fort' },
-      [{ name: 'Hotel 1' }, { name: 'Hotel 2' }, { name: 'Hotel 3' }],
-      3,
-      4
-    );
+    expect(reply).toContain('options are ready');
+    expect(buildBrowseResultsPageReplyMock).not.toHaveBeenCalled();
     expect(handleMessageMock).not.toHaveBeenCalled();
   });
 
   it.each([
-    'Stop',
-    'End',
-    "Thanks I'll decide later",
-    'Leave these with me and I will come back to them tomorrow',
-    'This is enough for tonight; I want to look at the options another day',
+    'Please pause these hotel options for now',
+    'Please pause my hotel request',
+    "Thanks, pause the hotel request; I'll decide later",
+    'Pause this hotel request and I will come back to it tomorrow',
+    'This is enough for tonight; pause the hotel options until another day',
   ])(
     'pauses hotel result delivery for %s without replaying the saved page',
     async (message) => {
@@ -3836,24 +4596,27 @@ describe('webhook hotel search flow', () => {
       });
       llmDecideMock.mockResolvedValueOnce({
         contractVersion: '2.0', responseText: 'No problem — I will pause these options for now.',
-        intent: 'general_inquiry', intentConfidence: 0.96,
+        intent: 'hotel_search', intentConfidence: 0.96,
         ambiguity: { isAmbiguous: false, alternatives: [] }, clarificationRequired: false,
         parameters: {}, fieldUpdates: {}, memoryCandidates: [], missingFields: [],
         taskTransition: 'pause', proposedAction: { name: 'none', arguments: {} },
-        unresolvedQuestions: [], suggestedAction: 'clarify', confidence: 0.96,
+        unresolvedQuestions: [], suggestedAction: 'none', confidence: 0.96,
+        structuredOperation: { action: 'workflow_transition', operation: 'pause', intent: 'hotel_search',
+          source: { workflow: 'hotel', id: 'hotel-session-1', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+          target: null, criteria: {} },
       });
 
       const reply = await processInboundMessage(buildTextMessage(message), `corr-pause-${message}`);
 
       expect(reply).toContain('pause these options');
       expect(llmDecideMock).toHaveBeenCalled();
-      expect(pauseHotelOutboundMock).toHaveBeenCalledWith('whatsapp:+15550009999');
+      expect(pauseHotelSearchSessionMock).toHaveBeenCalledWith('whatsapp:+15550009999');
       expect(buildBrowseResultsPageReplyMock).not.toHaveBeenCalled();
       expect(sendWhatsAppMessagesMock).not.toHaveBeenCalled();
     }
   );
 
-  it('treats natural waiting messages as status checks for ready hotel results', async () => {
+  it('answers a natural waiting status check without replaying ready hotel results', async () => {
     const results = [
       { name: 'Hotel 1' },
       { name: 'Hotel 2' },
@@ -3869,23 +4632,22 @@ describe('webhook hotel search flow', () => {
       updatedAt: '2026-06-01T10:00:00.000Z',
     });
     buildBrowseResultsPageReplyMock.mockReturnValue('First page replay');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'The hotel search has finished and your options are ready. Would you like me to show them?' });
 
     const reply = await processInboundMessage(
       buildTextMessage('how long will this take ?'),
       'corr-webhook-13'
     );
 
-    expect(reply).toBe('First page replay');
-    expect(buildBrowseResultsPageReplyMock).toHaveBeenCalledWith(
-      { location: 'Galle Fort' },
-      [{ name: 'Hotel 1' }, { name: 'Hotel 2' }, { name: 'Hotel 3' }],
-      3,
-      4
-    );
+    expect(reply).toContain('options are ready');
+    expect(buildBrowseResultsPageReplyMock).not.toHaveBeenCalled();
     expect(handleMessageMock).not.toHaveBeenCalled();
   });
 
-  it('restores the latest submitted hotel form when resume has no active session', async () => {
+  it('does not recreate a hotel workflow from a historical form when resume has no active workflow', async () => {
     getHotelSearchSessionMock.mockResolvedValue(null);
     getLatestServiceRequestMock.mockResolvedValue({
       id: 'request-1',
@@ -3904,35 +4666,26 @@ describe('webhook hotel search flow', () => {
       createdAt: new Date('2026-06-01T10:00:00.000Z'),
     });
 
-    const reply = await processInboundMessage(buildTextMessage('resume'), 'corr-webhook-14');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.94,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'I do not see an active hotel request to resume. Would you like to start a new hotel search?',
+      followUpQuestion: { text: 'Would you like to start a new hotel search?', expectedAnswerType: 'confirmation' } });
+    const reply = await processCanonicalReply(buildTextMessage('resume'), 'corr-webhook-14');
 
-    expect(reply).toContain("I've gathered the following details");
-    expect(reply).toContain('Destination: Colombo');
-    expect(reply).toContain('Guests: 3');
-    expect(saveAwaitingPreferencesMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({
-        location: 'Colombo',
-        checkinDate: '2026-06-12',
-        checkoutDate: '2026-06-15',
-        guests: 3,
-        budgetPerNight: {
-          amount: 100,
-          currency: 'USD',
-        },
-      })
-    );
-    expect(handleMessageMock).not.toHaveBeenCalled();
+    expect(reply).toContain('active hotel request to resume');
+    expect(saveAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(saveHotelFormSentMock).not.toHaveBeenCalled();
   });
 
   it('greets with the saved preferred name after profile completion', async () => {
-    const reply = await processInboundMessage(buildTextMessage('done'), 'corr-webhook-7');
+    const reply = await processInboundMessage(buildTextMessage('Hi'), 'corr-webhook-7');
 
     expect(reply).toContain('Hi Sam, I am Yana');
-    expect(reply).toContain('Thank you for the information');
+    expect(reply).toContain('Tell me what you have in mind');
   });
 
   it('introduces Yana as a personal travel concierge on the first greeting', async () => {
+    getProfileMock.mockResolvedValue({ userId: 'whatsapp:+15550009999', form: { preferredName: null } });
     llmDecideMock.mockResolvedValue({ intent: 'greeting', responseText: 'Hello Jeremy! How can I help you today?',
       parameters: {}, missingFields: [], suggestedAction: 'none', confidence: 0.96 });
     const message = buildTextMessage('Hi');
@@ -4092,14 +4845,16 @@ describe('webhook hotel search flow', () => {
   });
 
   it('acknowledges a deferral without claiming to pause a nonexistent workflow', async () => {
+    mockGeneralAnswer('That is fine. I can help whenever you would like to continue.');
     const reply = await processInboundMessage(buildTextMessage('maybe later'), 'corr-no-active-deferral');
     expect(reply).toContain('whenever you would like to continue');
     expect(reply).not.toContain('paused your current request');
     expect(pauseHotelOutboundMock).not.toHaveBeenCalled();
   });
 
-  it('keeps a saved hotel sourcing request and selected property when reset pauses the journey', async () => {
+  it('keeps a saved hotel sourcing request and selected property for the canonical reset transaction', async () => {
     getHotelSearchSessionMock.mockResolvedValue({
+      id: 'hotel-reset-workflow', revision: 6,
       userId: 'whatsapp:+15550009999', lifecycleStatus: 'active',
       stage: 'booking_provider_pending', state: 'booking_provider_pending',
       sourcingRequestId: 'saved-sourcing-request',
@@ -4107,10 +4862,10 @@ describe('webhook hotel search flow', () => {
       updatedAt: '2026-10-27T10:00:00.000Z',
     });
 
-    const reply = await processInboundMessage(buildTextMessage('reset'), 'corr-reset-keeps-sourcing-request');
+    const { reply } = await processNormalizedInboundMessage(buildTextMessage('reset'), 'corr-reset-keeps-sourcing-request');
 
     expect(reply).toContain('Your saved requests are paused');
-    expect(pauseHotelOutboundMock).toHaveBeenCalledWith('whatsapp:+15550009999');
+    expect(pauseHotelSearchSessionMock).toHaveBeenCalledWith('whatsapp:+15550009999');
     expect(clearHotelSearchSessionMock).not.toHaveBeenCalled();
     expect(clearItineraryWorkspaceMock).not.toHaveBeenCalled();
   });
@@ -4141,15 +4896,20 @@ describe('webhook hotel search flow', () => {
 
   it('explicitly resumes the most recent paused journey without borrowing another flow', async () => {
     getItinerarySessionMock.mockResolvedValue(buildItinerarySession({
-      lifecycleStatus: 'paused', state: 'showing_itinerary', updatedAt: '2026-10-27T10:00:00.000Z',
+      id: 'paused-itinerary', revision: 3, lifecycleStatus: 'paused', state: 'showing_itinerary', updatedAt: '2026-10-27T10:00:00.000Z',
     }));
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'itinerary_plan', parameters: {},
+      missingFields: [], taskTransition: 'resume', suggestedAction: 'none', confidence: 0.97,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'I resumed your itinerary request.',
+      structuredOperation: { action: 'workflow_transition', operation: 'resume', intent: 'itinerary_plan',
+        source: null, target: { workflow: 'itinerary', id: 'paused-itinerary', expectedRevision: 3,
+          expectedLifecycleStatus: 'paused' }, criteria: {} } });
 
-    const reply = await processInboundMessage(buildTextMessage('resume'), 'corr-resume-paused-itinerary');
+    const reply = await processInboundMessage(buildTextMessage('Please resume my itinerary request'), 'corr-resume-paused-itinerary');
 
     expect(resumeItinerarySessionMock).toHaveBeenCalledWith('whatsapp:+15550009999');
     expect(reply).toContain('resumed your itinerary request');
-    expect(reply).toContain('Your saved details are ready to continue.');
-    expect(llmDecideMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -4158,22 +4918,29 @@ describe('webhook hotel search flow', () => {
     'I need an airport transfer.',
     'I need a driver tomorrow.',
     'We need transport for six people.',
-  ])('starts the transport form flow for logistics intent: %s', async (message) => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
+  ])('creates a transport draft only after CORE receives an authorized proposal: %s', async (message) => {
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'logistics_request',
+      parameters: {}, missingFields: ['pickupLocation', 'destination', 'pickupDate'],
+      taskTransition: 'continue', suggestedAction: 'ask_missing', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'logistics_request',
+        source: null, target: { workflow: 'logistics', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' }, criteria: {} },
+      responseText: 'I can help arrange a ride. Where should the driver pick you up and take you?',
+      followUpQuestion: { text: 'Where should the driver pick you up and take you?', expectedAnswerType: 'location' } });
 
     const reply = await processInboundMessage(buildTextMessage(message), 'corr-logistics-intent');
 
-    expect(reply).toContain('quick transport request form');
-    expect(reply).toContain('https://forms.yana.example/forms/logistics/');
-    expect(saveTransportFormSentMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      message,
-      expect.objectContaining({ preferredName: 'Sam' })
-    );
+    expect(reply).toContain('Where should the driver pick you up');
+    expect(saveLogisticsAwaitingPreferencesMock).toHaveBeenCalledWith(
+      'whatsapp:+15550009999', expect.any(Object), expect.any(Object));
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
+    expect(saveTransportFormSentMock).not.toHaveBeenCalled();
     expect(saveHotelFormSentMock).not.toHaveBeenCalled();
   });
 
-  it('restores the latest submitted transport form and asks for extra requirements', async () => {
+  it('does not recreate a transport workflow from an ambiguous reply and a historical form alone', async () => {
     getLatestServiceRequestMock.mockImplementation(async (_userId: string, type: string) =>
       type === 'logistics'
         ? {
@@ -4194,19 +4961,21 @@ describe('webhook hotel search flow', () => {
         : null
     );
 
-    const reply = await processInboundMessage(buildTextMessage('done'), 'corr-logistics-form');
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'ask_missing', confidence: 0.91,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Would you like to continue an earlier transport request or start something new?',
+      followUpQuestion: { text: 'Would you like to continue an earlier transport request or start something new?', expectedAnswerType: 'confirmation' } });
+    const reply = await processCanonicalReply(buildTextMessage('done'), 'corr-logistics-form');
 
-    expect(reply).toContain("I've gathered your transport details");
-    expect(reply).toContain('Pickup: Colombo Fort');
-    expect(reply).toContain('Destination: Galle');
-    expect(saveLogisticsAwaitingPreferencesMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({ pickupLocation: 'Colombo Fort', destination: 'Galle' })
-    );
+    expect(reply).toContain('continue an earlier transport request or start something new');
+    expect(saveLogisticsAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(saveLogisticsSearchingMock).not.toHaveBeenCalled();
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
   });
 
-  it('acknowledges transport requirements immediately and searches in the background', async () => {
+  it('records transport requirements but waits for explicit permission before searching', async () => {
     getLogisticsSearchSessionMock.mockResolvedValue(buildLogisticsSession({
+      id: 'transport-preference-only', revision: 4, lifecycleStatus: 'active',
       stage: 'awaiting_preferences',
       state: 'awaiting_preferences',
       criteria: {
@@ -4228,34 +4997,29 @@ describe('webhook hotel search flow', () => {
         { id: '4', provider: 'Private Chauffeur', vehicle: 'Luxury car', estimatedPrice: '$$$$', vehicleType: 'Luxury', capacity: 3, luggageCapacity: 'Medium', estimatedDuration: 'Confirm live route time' },
       ],
     });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'logistics_request',
+      parameters: { additionalPreferences: 'English-speaking driver with multiple stops' },
+      fieldUpdates: { additionalPreferences: 'English-speaking driver with multiple stops' },
+      missingFields: [], taskTransition: 'continue', suggestedAction: 'none', confidence: 0.97,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'update', intent: 'logistics_request',
+        source: { workflow: 'logistics', id: 'transport-preference-only', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        target: { workflow: 'logistics', id: 'transport-preference-only', expectedRevision: 4, expectedLifecycleStatus: 'active' },
+        criteria: { additionalPreferences: 'English-speaking driver with multiple stops' } },
+      responseText: 'I have noted the transport requirements. Would you like me to search for options now?' });
 
     const reply = await processInboundMessage(
       buildTextMessage('I want an English-speaking driver with multiple stops'),
       'corr-logistics-search'
     );
 
-    expect(reply).toContain('searching the best transport matches');
-    expect(saveLogisticsSearchingMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.objectContaining({
-        pickupLocation: 'Colombo Fort',
-        additionalPreferences: 'I want an English-speaking driver with multiple stops',
-      })
-    );
-
-    await vi.waitFor(() => {
-      expect(handleLogisticsProviderSearchMock).toHaveBeenCalled();
-    });
-    await vi.waitFor(() => expect(sendWhatsAppMessagesMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      expect.arrayContaining([
-        expect.objectContaining({ body: expect.stringContaining('not live provider inventory or confirmed quotes') }),
-        expect.objectContaining({ body: expect.stringContaining('Quote status:') }),
-        expect.objectContaining({ body: expect.stringContaining('Request operator quote') }),
-        expect.objectContaining({ body: expect.stringContaining('Why Yana picked it:') }),
-      ]),
-      expect.objectContaining({ voice: undefined, from: 'whatsapp:+15550000000', shouldContinue: expect.any(Function) })
-    ));
+    expect(reply).toContain('noted the transport requirements');
+    expect(applyLogisticsCriteriaPatchMock).toHaveBeenCalledWith('whatsapp:+15550009999', 4,
+      expect.objectContaining({ additionalPreferences: 'English-speaking driver with multiple stops' }));
+    expect(saveLogisticsSearchingMock).not.toHaveBeenCalled();
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
+    expect(saveLogisticsResultsMock).not.toHaveBeenCalled();
+    expect(sendWhatsAppMessagesMock).not.toHaveBeenCalled();
   });
 
   it('paginates saved transport suggestions', async () => {
@@ -4290,7 +5054,7 @@ describe('webhook hotel search flow', () => {
     expect(registryExecution).toHaveBeenCalledWith(
       expect.objectContaining({ decision: expect.objectContaining({ targetFlow: 'logistics' }) }),
       expect.objectContaining({ userId: 'whatsapp:+15550009999' }),
-      { requireActiveFlow: true, allowLegacyContinuation: true }
+      { requireActiveFlow: true }
     );
     expect(registryExecution.mock.instances.some((registry) => registry.has('logistics'))).toBe(true);
     expect(sendWhatsAppMessagesMock).toHaveBeenCalledWith(
@@ -4309,23 +5073,21 @@ describe('webhook hotel search flow', () => {
     );
   });
 
-  it('opens the transport booking request form after selection', async () => {
-    process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
+  it('does not open a transport quote form from unbound numeric text', async () => {
     getLogisticsSearchSessionMock.mockResolvedValue(buildLogisticsSession({
       stage: 'results',
       state: 'awaiting_selection',
       latestDisplayedBatchIndex: 0,
     }));
-    selectTransportOptionMock.mockResolvedValue({
-      selectedOptionSnapshot: { id: '1', provider: 'Private Driver', vehicle: 'SUV' },
-    });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'general_inquiry', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'none', confidence: 0.96,
+      proposedAction: { name: 'none', arguments: {} },
+      responseText: 'Which ride option would you like to ask about? Please select it from the displayed options.' });
+    const reply = await processCanonicalReply(buildTextMessage('book 1'), 'corr-logistics-book');
 
-    const reply = await processInboundMessage(buildTextMessage('book 1'), 'corr-logistics-book');
-
-    expect(reply).toContain('short transport quote-request form');
-    expect(reply).toContain('does not book a vehicle or confirm availability or price');
-    expect(reply).toContain('https://forms.yana.example/forms/logistics_booking/');
-    expect(selectTransportOptionMock).toHaveBeenCalledWith('whatsapp:+15550009999', 1);
+    expect(reply).toContain('Which ride option would you like to ask about?');
+    expect(selectTransportOptionMock).not.toHaveBeenCalled();
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
   });
 
   it('keeps a submitted transport request at an honest operator-confirmation boundary', async () => {
@@ -4333,6 +5095,7 @@ describe('webhook hotel search flow', () => {
       stage: 'provider_pending',
       state: 'provider_pending',
     }));
+    mockGeneralAnswer('Your transport quote request is prepared. No vehicle, availability, or price is confirmed; an operator must review it.');
 
     const reply = await processInboundMessage(buildTextMessage('is my request ready'), 'corr-logistics-pending');
 
@@ -4341,20 +5104,21 @@ describe('webhook hotel search flow', () => {
     expect(reply).toContain('operator must review it');
   });
 
-  it('clears transport state on reset', async () => {
+  it('preserves transport state for the canonical reset transaction', async () => {
     getLogisticsSearchSessionMock.mockResolvedValue(buildLogisticsSession({
+      id: 'logistics-reset-workflow', revision: 2, lifecycleStatus: 'active',
       stage: 'results',
       state: 'awaiting_selection',
     }));
 
-    const reply = await processInboundMessage(buildTextMessage('reset'), 'corr-logistics-reset');
+    const { reply } = await processNormalizedInboundMessage(buildTextMessage('reset'), 'corr-logistics-reset');
 
     expect(reply).toContain('Your saved requests are paused');
     expect(clearLogisticsSearchSessionMock).not.toHaveBeenCalled();
     expect(pauseLogisticsSearchSessionMock).toHaveBeenCalledWith('whatsapp:+15550009999');
   });
 
-  it('transcribes a transport voice note and starts transport flow', async () => {
+  it('transcribes an incomplete transport voice note and asks for details without creating a workflow', async () => {
     process.env.FORM_PUBLIC_BASE_URL = 'https://forms.yana.example';
     transcribeMock.mockResolvedValue({
       transcript: 'I need an airport transfer',
@@ -4362,15 +5126,84 @@ describe('webhook hotel search flow', () => {
       bytes: 2048,
       model: 'transcription-test-model',
     });
+    llmDecideMock.mockResolvedValue({ intent: 'logistics_request', parameters: {},
+      missingFields: ['pickupLocation', 'destination', 'pickupDate', 'passengers'],
+      suggestedAction: 'clarify', confidence: 0.98,
+      clarificationQuestion: 'Where would you like to be picked up and dropped off, and on what date?',
+      responseText: 'Where would you like to be picked up and dropped off, and on what date?' });
 
     const result = await processWebhookPayload(buildAudioPayload(), 'corr-logistics-voice');
 
-    expect(result.reply).toContain('quick transport request form');
-    expect(saveTransportFormSentMock).toHaveBeenCalledWith(
-      'whatsapp:+15550009999',
-      'I need an airport transfer',
-      expect.objectContaining({ preferredName: 'Sam' })
-    );
+    expect(result.reply).toContain('Could you clarify which detail you would like to provide first?');
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(saveLogisticsAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
+    expect(saveLogisticsSearchingMock).not.toHaveBeenCalled();
+    expect(saveTransportFormSentMock).not.toHaveBeenCalled();
+  });
+
+  it('gives a bounded retry message when the central model rejects a transcribed voice turn for token limits', async () => {
+    transcribeMock.mockResolvedValue({ transcript: 'Can you help me plan a day in Ella?', contentType: 'audio/ogg',
+      bytes: 2048, model: 'transcription-test-model' });
+    llmDecideMock.mockRejectedValue(new LLMServiceError('provider token limit', 'PROVIDER_RATE_LIMITED', true,
+      { status: 413, type: 'tokens', code: 'rate_limit_exceeded', retryAfterMs: 5_000 }));
+
+    const result = await processWebhookPayload(buildAudioPayload(), 'corr-voice-token-limit');
+
+    expect(result.reply).toContain('service is busy');
+    expect(result.reply).toContain('about 5 seconds');
+    expect(result.reply).toContain('conversation details are being kept');
+    expect(result.reply).not.toContain('Groq');
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Plan my itinerary', 'itinerary'],
+    ['I need an airport transfer', 'transport'],
+  ])('does not create a %s workflow from an unknown voice proposal (%s)', async (transcript) => {
+    transcribeMock.mockResolvedValue({ transcript, contentType: 'audio/ogg', bytes: 2048,
+      model: 'transcription-test-model' });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'unclear', parameters: {},
+      missingFields: [], taskTransition: 'none', suggestedAction: 'clarify', confidence: 0.2,
+      proposedAction: { name: 'none', arguments: {} }, responseText: 'Could you clarify what you would like help planning?' });
+    const result = await processWebhookPayload(buildAudioPayload(), `corr-unknown-voice-${transcript.length}`);
+
+    expect(result.reply).toContain('Could you clarify');
+    expect(llmDecideMock).toHaveBeenCalledOnce();
+    expect(saveItineraryAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(saveLogisticsAwaitingPreferencesMock).not.toHaveBeenCalled();
+    expect(saveItineraryFormSentMock).not.toHaveBeenCalled();
+    expect(saveTransportFormSentMock).not.toHaveBeenCalled();
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
+    expect(handleBrowseSearchMock).not.toHaveBeenCalled();
+  });
+
+  it('creates a transport draft from a transcribed request only after CORE receives an authorized proposal', async () => {
+    transcribeMock.mockResolvedValue({ transcript: 'Arrange an airport ride from Colombo to Negombo on 4 December 2026 for two passengers',
+      contentType: 'audio/ogg', bytes: 2048, model: 'transcription-test-model' });
+    llmDecideMock.mockResolvedValue({ contractVersion: '2.0', intent: 'logistics_request',
+      parameters: { pickupLocation: 'Colombo', destination: 'Negombo', pickupDate: '2026-12-04', passengers: 2 },
+      missingFields: [], taskTransition: 'continue', suggestedAction: 'ask_missing', confidence: 0.98,
+      proposedAction: { name: 'none', arguments: {} },
+      structuredOperation: { action: 'workflow_transition', operation: 'create', intent: 'logistics_request',
+        source: null, target: { workflow: 'logistics', id: null, expectedRevision: null,
+          expectedLifecycleStatus: 'absent' },
+        criteria: { pickupLocation: 'Colombo', destination: 'Negombo', pickupDate: '2026-12-04', passengers: 2 } },
+      responseText: 'I have the airport ride details. What pickup time should I use?',
+      followUpQuestion: { text: 'What pickup time should I use?', expectedAnswerType: 'time' } });
+
+    const result = await processWebhookPayload(buildAudioPayload(), 'corr-authorized-transport-voice');
+
+    expect(result.inboundMessage.inputType).toBe('voice');
+    expect(result.reply).toContain('What pickup time should I use?');
+    expect(saveLogisticsAwaitingPreferencesMock).toHaveBeenCalledWith('whatsapp:+15550009999',
+      expect.objectContaining({ pickupLocation: 'Colombo', destination: 'Negombo', passengers: 2 }), expect.any(Object));
+    expect(saveTransportFormSentMock).not.toHaveBeenCalled();
+    expect(saveLogisticsSearchingMock).not.toHaveBeenCalled();
+    expect(handleLogisticsProviderSearchMock).not.toHaveBeenCalled();
+    expect(llmDecideMock).toHaveBeenCalledOnce();
   });
 });
 

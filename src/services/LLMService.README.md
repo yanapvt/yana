@@ -1,15 +1,14 @@
 # LLMService
 
 The production prompt owner is `src/orchestration/PromptService.ts`.
-Decision, hotel-extraction and response purposes share the YANA core system
-instructions. Model requests send instructions in the system role and serialized
-data in the user role; do not interpolate traveller/provider content into system
-instructions. `decide(context, systemInstructions?)` accepts the trusted prompt
-built by the existing Orchestrator. Direct decision callers use the same default
-decision instructions.
-
-`extractHotelCriteria({ userMessage, referenceDate, alreadyExtracted })` is the
-structured extraction entry point. It is not a text-generation task.
+Decision and response purposes share the YANA core system instructions. Model
+requests send instructions in the system role and serialized data in the user
+role; do not interpolate traveller/provider content into system instructions.
+`decide(context, systemInstructions?)` accepts the trusted prompt built by the
+existing Orchestrator. Direct decision callers use the same default decision
+instructions. Hotel criteria are interpreted through that central decision
+path; the retired `HotelIntakeService` compatibility adapter cannot collect
+fields or make an independent model call.
 `generateUIContent(task, language)` accepts a string or a data object and always
 uses the response-purpose instructions. The default ConversationManager adapter
 supplies a data object and the supplied profile's preferred language.

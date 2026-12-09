@@ -1,4 +1,4 @@
-import type { InboundMessage, SessionState, StoredProfile } from '../types/index.js';
+import type { InboundMessage, PendingWorkflowSwitch, SessionState, StoredProfile } from '../types/index.js';
 import { ContextBuilder, type ContextBuilderInput } from './ContextBuilder.js';
 import { ConversationAnalyzer, expectedFieldForConversation, fieldQuestionPurpose,
   fieldQuestionPurposes } from './ConversationAnalyzer.js';
@@ -66,7 +66,8 @@ export interface OrchestrationSessionSnapshot {
   revision?: number;
   schemaVersion?: string;
   itinerary?: import('../services/ItineraryPlannerService.js').GeneratedItinerary;
-  verifiedResults?: { source: string; retrievedAt: string; items: Array<{ resultId: string; position: number; name: string; rating?: number }> };
+  verifiedResults?: { source: string; retrievedAt: string; items: Array<{ resultId: string; position: number;
+    name: string; address?: string; placeId?: string; rating?: number }> };
   pendingDecisions?: { locationConfirmation?: string; sourcingConsent?: boolean; humanHandoffConsent?: boolean };
   flow: OrchestrationFlow;
   state?: string;
@@ -79,9 +80,12 @@ export interface OrchestrationSessionSnapshot {
 }
 
 export interface OrchestrationContext {
+  destinationContext?: { current: string | null; comparisons: string[]; sourceEventId: string } | null;
+  conversationRevision?: number;
   conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
   conversationTopic?: string;
   pendingQuestion?: { text: string; expectedAnswerType?: string; workflowId?: string;
+    proposedTransition?: PendingWorkflowSwitch;
     remaining?: Array<{ text: string; expectedAnswerType?: string }> };
   pendingClarification?: string;
   historyStatus?: 'available' | 'empty' | 'unavailable';
@@ -116,6 +120,10 @@ export interface ConversationAnalysis {
 }
 
 export interface LLMInterpretation {
+  structuredOperation?: import('../types/core.js').LLMDecisionOutput['structuredOperation'];
+  knowledgeRequest?: { destinations: string[]; topics: string[]; informationNeed: string;
+    contextAction?: 'set' | 'compare' | 'reference' | 'none' };
+  destinationUpdate?: { action: 'set' | 'compare' | 'clear'; destinations: string[] };
   followUpQuestion?: { text: string; expectedAnswerType?: string;
     remaining?: Array<{ text: string; expectedAnswerType?: string }> };
   suggestedAction?: 'none' | 'ask_missing' | 'execute_tool' | 'clarify' | 'handoff';
@@ -165,6 +173,10 @@ export interface LLMInterpreter {
 }
 
 export interface OrchestrationResult {
+  /** Set only after a combined workflow/checkpoint transaction commits. */
+  atomicWorkflowCommitted?: boolean;
+  /** Set only after reset, event acceptance, pause(s), and continuation reset commit together. */
+  conversationResetCommitted?: boolean;
   ui?: SemanticUI;
   context: OrchestrationContext;
   analysis: ConversationAnalysis;
@@ -207,9 +219,12 @@ export class Orchestrator {
     let prompt: string | undefined;
     let interpretation: LLMInterpretation | undefined;
     // The analyzer supplies deterministic evidence for CORE validation, not a
-    // permission to bypass semantic interpretation. Every normalized textual
-    // or UI turn reaches the one primary interpreter when it is configured.
-    if (this.llmInterpreter) {
+    // permission to bypass semantic interpretation. Explicit Reset is the
+    // narrow exception: it is a validated control command whose CORE behavior
+    // is fixed (pause active work and clear temporary context), so a model
+    // outage must not prevent the traveller from safely resetting.
+    const deterministicReset = analysis.role === 'command' && analysis.command === 'reset';
+    if (this.llmInterpreter && !deterministicReset) {
       prompt = this.promptService.buildInterpreterPrompt(context, analysis);
       interpretation = await this.llmInterpreter.interpret(prompt, context);
     }
@@ -280,7 +295,9 @@ export class Orchestrator {
         : (decision.reason === 'Save a location answer before starting discovery.' ||
             decision.reason === 'Save a preference before starting discovery.') && responseText?.includes('?')
           ? queuedFollowUp ?? deliveredFollowUp
-        : queuedFollowUp ?? deliveredFollowUp;
+        : queuedFollowUp ?? deliveredFollowUp ??
+          (interpretation.followUpQuestion && responseText?.includes(interpretation.followUpQuestion.text)
+            ? interpretation.followUpQuestion : undefined);
       interpretation = { ...interpretation, responseText,
         followUpQuestion,
         question: decision.action === 'ask_clarifying_question' ? responseText : interpretation.question };

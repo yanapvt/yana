@@ -1,6 +1,6 @@
 import type { ConversationAnalysis, LLMInterpretation, OrchestrationContext, OrchestrationDecision } from './Orchestrator.js';
 
-export type LLMPurpose = 'decision' | 'hotel-extraction' | 'response';
+export type LLMPurpose = 'decision' | 'response';
 
 /** Trusted instructions only; never interpolate traveller or provider data here. */
 export const YANA_CORE_SYSTEM_PROMPT = `You are YANA, Your AI Navigation Agent: a context-aware travel companion that helps travellers navigate their journey in Sri Lanka and other supported destinations.
@@ -79,6 +79,7 @@ CONTINUITY
 - Resume from validated fields and preserve the previous workflow during an interruption.
 - Interpret the current message on its own terms. An awaited field is context, not proof that this message answers it.
 - Treat pendingQuestion and expectedAnswerType as the immediate conversational reference for a short reply. If a place name may be misspelled, offer a concise likely correction or ask for confirmation; never restart onboarding because the reply is short.
+- If pendingQuestion includes proposedTransition, treat it as the exact switch proposal the traveller is being asked to confirm. For a clear affirmative, return the same workflow, source/target identities, revisions and criteria; for a refusal, preserve the source task. This proposal is context only: CORE must authorize it again against current persisted state.
 - An active schema defines requirements for a requested backend action; it does not decide the next conversational reply.
 
 USEFUL INITIATIVE
@@ -113,6 +114,7 @@ Routing guidance:
 - A request for ideas, activities, excursions, or things to do in one place on a specific day is an explore/discovery request; classify it as search_excursions, not plan_itinerary.
 - Use plan_itinerary only when the user asks for a full trip, multi-day route, or day-by-day itinerary.
 - Explore/discovery is not a booking request. Use a booking intent only when the user explicitly asks to reserve, book, purchase, pay, or says they are ready to book.
+- A clear request to find, search for, or show discovery options is explicit permission to perform that discovery search, but not to book or claim date-specific availability. When the location and the workflow's discovery criteria are present, propose the matching registered search action and an exact workflow_transition create/switch/update proposal bound to the supplied current state. For a new workflow use source:null and target {workflow:<matching flow>, id:null, expectedRevision:null, expectedLifecycleStatus:"absent"}; put only validated extracted fields in criteria. If required discovery criteria are missing, propose the authorized workflow transition and ask one specific question instead of promising results. CORE/ControlPlane remains the only authority that can accept the transition or dispatch the provider search.
 - If you cannot tell which service the user wants, use general_inquiry or unclear with suggestedAction clarify instead of guessing a service.
 - A question about lunch, hotels, weather or another topic during an active workflow can be a side question. If the traveller asks for information without asking to start a new task, use general_inquiry, taskTransition none, suggestedAction none and a useful responseText. Do not copy the active workflow's missing field into this reply.
 - For greetings, thanks, and other conversational replies that need no backend action, use suggestedAction none and a natural responseText. Do not propose a schema or ask for an active workflow field.
@@ -125,6 +127,8 @@ Routing guidance:
 Respond ONLY with valid JSON, no additional text. Use only the keys below. Omit optional keys when they do not apply; never emit null values, placeholder keys, or text such as "optional reason" as a JSON key.
 - contractVersion: "2.0"
 - responseText: a concise proposed traveller-facing reply; never claim an unverified action completed
+- knowledgeRequest: optional {destinations, topics, informationNeed, contextAction} for stable destination facts. contextAction is set only when the traveller explicitly chooses or changes their current destination; compare for a comparison; reference for a contextual follow-up; otherwise none. Never use this for live hours, weather, availability, prices, bookings or routes. The backend separately validates the proposal.
+- destinationUpdate: optional {action, destinations} when the traveller explicitly selects or corrects a conversational destination, even without a knowledge question. action is set with one explicitly named current destination, compare with two destinations, or clear with an empty array when the traveller explicitly releases the destination. Never propose an update for a historical mention or ambiguous reference. The backend validates it separately.
 - intent: detected intent (string, using the supplied available schema names or general_inquiry, unclear, greeting, profile_update)
 - intentConfidence: the same calibrated value as confidence
 - ambiguity: {isAmbiguous, alternatives, reason}; omit reason when there is no ambiguity
@@ -139,16 +143,12 @@ Respond ONLY with valid JSON, no additional text. Use only the keys below. Omit 
 - recommendedSchema: only a supplied registered schema, when applicable
 - uiRecommendation: optional {mode, schemaId}; use only supplied UI modes and schemas
 - proposedAction: optional {name, arguments}; name is only none | search | open_form | handoff. Its arguments may contain only schemaId. Put locations, dates, preferences and every other candidate field in parameters or fieldUpdates, never in proposedAction.arguments.
+- For a workflow lifecycle change, propose structuredOperation only as {action:"workflow_transition", operation:"create"|"switch"|"pause"|"resume"|"update", intent, source, target, criteria, destinationUpdate?}. Use the canonical lifecycle intent in this object: hotel_search, restaurant_search, excursion_search, logistics_request, or itinerary_plan (the top-level intent still uses the supplied schema name). Use exact source keys workflow,id,expectedRevision,expectedLifecycleStatus; use exact target keys workflow,id,expectedRevision,expectedLifecycleStatus. Copy the active source identity, revision and lifecycle state exactly from sessionState, and a paused target from pausedTasks. Use null for source when there is no active workflow; for a new target use id:null, expectedRevision:null and expectedLifecycleStatus:"absent". For update, source and target must both identify the same active workflow and revision. criteria must be exactly the criteria for the proposed create/resume/update, or {} for pause. Include destinationUpdate exactly when proposing one. Match operation to taskTransition: create=continue (or none), switch=switch, pause=pause, resume=resume, update=continue. Omit this proposal if uncertain, clarification is needed, or no lifecycle change is requested. Generic continue_flow/switch_flow decisions do not authorize lifecycle writes; CORE decides whether the exact proposal is permitted.
+- For structured UI/form events, structuredOperation may propose only the matching explicit operation: update_draft with workflow, workflowId, expectedRevision and fields; submit_form with formType, workflowId, expectedRevision and payloadDigest; edit_itinerary with workflowId, expectedRevision and command. Copy identifiers and values exactly from the supplied event metadata. Never echo form fields or personal data into the operation proposal. Omit it when uncertain, when clarification is needed, or for ordinary conversation. This is a proposal; CORE decides whether it is permitted.
 - unresolvedQuestions: concise unresolved questions (string[])
 - suggestedAction: none | ask_missing | execute_tool | clarify | handoff
 - confidence: number between 0 and 1
 - reasoning: optional short explanation (string)`,
-  'hotel-extraction': `Extract only hotel search criteria from userMessage. Do not execute tools or change state.
-Return JSON only, no prose, with only these optional keys: location, checkinDate, checkoutDate, guests, boardBasis, budgetPerNight.
-Use YYYY-MM-DD dates. Resolve relative dates using referenceDate in the data.
-Use boardBasis only if explicit: room_only, bnb, half_board, full_board, all_inclusive.
-Use budgetPerNight as {"amount": number, "currency": "USD"} when present; use the traveller's explicit currency if supplied.
-Do not invent missing values. Return {} when no criteria can be extracted. alreadyExtracted contains the deterministic extraction for this message.`,
   response: `Write the next user-facing WhatsApp reply. Return concise WhatsApp-ready text only.
 ConversationManager must not choose the next action. The supplied backend decision is already decided.
 - Use the supplied interpretation and decision without exposing internal names, schemas, actions, confidence or tools.
@@ -164,6 +164,9 @@ ConversationManager must not choose the next action. The supplied backend decisi
 
 export class PromptService {
   reconcileDecisionResponse(decision: OrchestrationDecision, interpretation: LLMInterpretation): string | undefined {
+    if (decision.reason === 'Clarify the restaurant destination before creating a transport request.') {
+      return 'I couldn’t match that restaurant to one confirmed place. Which restaurant should I use as the ride destination?';
+    }
     if (decision.reason === 'Save a location answer before starting discovery.' ||
         decision.reason === 'Save a preference before starting discovery.') {
       if (typeof decision.entities.durationNights === 'number') {
@@ -214,8 +217,27 @@ export class PromptService {
           : 'I’d be glad to help you plan your trip. Which part of Sri Lanka are you thinking of visiting?';
     }
     if (decision.action === 'ask_clarifying_question') {
+      if (decision.reason === 'Model proposal requires clarification or an authorized human handoff.' &&
+          decision.intent === 'hotel_search' && decision.targetFlow === 'none' &&
+          !interpretation.clarificationRequired && !interpretation.question &&
+          isGenericClarification(interpretation.responseText)) {
+        if (typeof interpretation.entities.checkinDate === 'string' ||
+            typeof interpretation.entities.checkoutDate === 'string') {
+          return 'I couldn’t validate those dates safely this time. Please resend the check-in and check-out as YYYY-MM-DD (for example, 2026-12-06 to 2026-12-08). I’ve kept your hotel request and haven’t started a search.';
+        }
+        const location = String(interpretation.entities.location ?? interpretation.entities.destination ?? '').trim();
+        return location && location.length <= 100
+          ? `I can help find hotel options in ${location}. What check-in date and how many guests should I use? I haven’t started a search yet.`
+          : 'I can help find hotel options. What area, check-in date and number of guests should I use? I haven’t started a search yet.';
+      }
       if (decision.reason.startsWith('Confirm whether to switch')) {
-        return 'Would you like to continue your current request or switch to the new one?';
+        const switchMatch = decision.reason.match(/^Confirm whether to switch from (\w+) to (\w+)\.$/);
+        if (switchMatch) {
+          const from = workflowLabel(switchMatch[1]);
+          const to = workflowLabel(switchMatch[2]);
+          return `Would you like me to switch from your ${from} request to a ${to} request? I’ll keep your ${from} saved.`;
+        }
+        return 'Would you like to switch to the new request? I’ll keep your current request saved.';
       }
       if (decision.reason === 'Clarify which service owns the proposed field question.') {
         return 'Which request would you like to continue with?';
@@ -275,4 +297,15 @@ export class PromptService {
   buildResponseGuidance(_context: OrchestrationContext): string {
     return this.buildSystemPrompt('response');
   }
+}
+
+function isGenericClarification(value: string | undefined): boolean {
+  return !value || /\b(?:could you clarify what you would like to do|what would you like to do|please clarify the requested change|how can i help)\b/i.test(value);
+}
+
+function workflowLabel(flow: string): string {
+  const labels: Record<string, string> = {
+    hotel: 'hotel', restaurant: 'restaurant', excursion: 'excursion', logistics: 'ride', itinerary: 'trip plan',
+  };
+  return labels[flow] ?? 'current';
 }

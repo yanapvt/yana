@@ -5,6 +5,7 @@
  */
 
 import { pool } from '../connection.js';
+import type { PoolClient } from 'pg';
 
 // ============================================================================
 // Types
@@ -55,6 +56,41 @@ export interface UserLanguageSettings {
 // ============================================================================
 
 export class UserRepository {
+  /**
+   * Ensure the durable identity and empty default records exist inside an
+   * already-owned transaction. This supports Explore conversations that begin
+   * before the traveller submits a profile form.
+   */
+  async createUserInTransaction(
+    phoneNumber: string,
+    phoneHash: string,
+    client: PoolClient
+  ): Promise<User> {
+    const result = await client.query<any>(
+      `INSERT INTO users (phone_number, phone_hash, created_at, updated_at)
+       VALUES ($1, $2, NOW(), NOW())
+       ON CONFLICT (phone_number) DO UPDATE SET updated_at = NOW()
+       RETURNING user_id, phone_number, phone_hash, created_at, updated_at`,
+      [phoneNumber, phoneHash]
+    );
+    const user = result.rows[0];
+    if (!user) throw new Error('Failed to ensure conversation identity');
+
+    await client.query(
+      'INSERT INTO user_profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING',
+      [user.user_id]
+    );
+    await client.query(
+      'INSERT INTO user_preferences (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING',
+      [user.user_id]
+    );
+    await client.query(
+      'INSERT INTO user_language_settings (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING',
+      [user.user_id]
+    );
+    return this.mapUser(user);
+  }
+
   /**
    * Create a new user with associated profile, preferences, and language settings
    * Idempotent: If user with phone number exists, returns existing user
@@ -238,7 +274,12 @@ export class UserRepository {
       values.push(updates.proactiveMessagingEnabled);
     }
     if (updates.notificationPreferences !== undefined) {
-      fields.push(`notification_preferences = $${paramIndex++}`);
+      // Workflow snapshots share this object. Merge notification settings into
+      // the current row rather than replacing it with a potentially stale copy.
+      if (Object.keys(updates.notificationPreferences).some((key) => /^yana/i.test(key))) {
+        throw new Error('Reserved notification preference key');
+      }
+      fields.push(`notification_preferences = COALESCE(notification_preferences, '{}'::jsonb) || $${paramIndex++}::jsonb`);
       values.push(JSON.stringify(updates.notificationPreferences));
     }
 

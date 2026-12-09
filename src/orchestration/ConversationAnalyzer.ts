@@ -14,6 +14,19 @@ export class ConversationAnalyzer {
       normalized,
       context.activeSession?.flow
     );
+    // Explore questions are conversational context, not a hidden workflow.
+    // Resolve short place answers against that question even while another
+    // saved workflow remains active; CORE will keep that workflow unchanged.
+    const explorePlaceQuestion = context.conversationTopic === 'explore' &&
+      context.pendingQuestion && !context.pendingQuestion.workflowId &&
+      /(?:location|destination|place|area|town)/i.test(context.pendingQuestion.expectedAnswerType ?? '') ||
+      context.conversationTopic === 'explore' && context.pendingQuestion && !context.pendingQuestion.workflowId &&
+      /\b(?:which|what|where)\b.{0,80}\b(?:part|area|place|destination|town|location|region)\b/i.test(context.pendingQuestion.text);
+    const explorePlaceAnswer = explorePlaceQuestion ? extractAwaitedFieldAnswer('destination', rawText) : undefined;
+    if (explorePlaceAnswer !== undefined && !isExplicitServiceRequest(normalized, deterministic.targetFlow, 'none')) {
+      return { role: 'answer_to_current_question', intent: 'general_inquiry', targetFlow: 'none',
+        entities: { destination: explorePlaceAnswer }, confidence: 0.9, rawText, shouldUseLLM: true };
+    }
     const pendingFlow = flowForConversationTopic(context.conversationTopic);
     const pendingField = expectedFieldForConversation(pendingFlow, context.pendingQuestion?.expectedAnswerType);
     const pendingApplies = pendingFlow !== 'none' && pendingField &&
@@ -166,7 +179,8 @@ function answerTypes(text: string): string[] {
   if (checkout) types.push('checkoutDate');
   if (/\bnights?\b/.test(normalized)) types.push('nights');
   if (/\bairports?\b/.test(normalized)) types.push('airport');
-  if (/\b(?:town|area|neighbou?rhood|location|where|destination|pick.?up|drop.?off)\b/.test(normalized)) types.push('location');
+  if (/\b(?:town|area|neighbou?rhood|location|where|destination|pick.?up(?!\s+time)|drop.?off(?!\s+time))\b/.test(normalized) ||
+      /\bwhich (?:part|region|province)\b/.test(normalized)) types.push('location');
   if (/\b(?:guests?|people|adults|children)\b/.test(normalized)) types.push('guests');
   if (/\bpassengers?\b/.test(normalized)) types.push('passengers');
   if (!checkin && !checkout && /\b(?:dates?|when|days?)\b/.test(normalized)) types.push('date');
@@ -179,7 +193,9 @@ function answerTypes(text: string): string[] {
  * delivered response exists; it cannot change the meaning of visible text. */
 export function fieldQuestionPurposes(response?: string,
   declared?: { text: string; expectedAnswerType?: string }): QuestionPurpose[] {
-  const questions = response === undefined ? (declared?.text ? [declared.text.trim()] : [])
+  const declaredText = declared?.text.trim();
+  const declaredDelivered = Boolean(response && declaredText && response.includes(declaredText));
+  const questions = response === undefined || declaredDelivered ? (declaredText ? [declaredText] : [])
     : (response.match(/[^.!?\n]{3,250}\?/g) ?? []).map((text) => text.trim());
   // Keep ownership cues bounded to the five registered workflows. An airport
   // alone names a place, and a question naming two services has no single owner.
@@ -235,13 +251,13 @@ export function fieldQuestionPurpose(response?: string,
 export function isExplicitServiceRequest(text: string, detectedFlow: OrchestrationFlow,
   pendingFlow: OrchestrationFlow): boolean {
   if (detectedFlow === 'none') return false;
-  if (/^(?:hotels?|restaurants?|dining|excursions?|activities|transport|transfers?|itinerary|shopping)$/.test(text)) return true;
+  if (/^(?:hotels?|restaurants?|dining|excursions?|activities|transport|transfers?|taxis?|cabs?|rides?|itinerary|shopping)$/.test(text)) return true;
   if (/\b(?:show|find|search|book|reserve|recommend|plan|switch to|instead|transfer|taxi|need|want)\b/.test(text) &&
-      /\b(?:hotels?|accommodation|restaurants?|excursions?|activities|transport|transfers?|taxi|itinerary)\b/.test(text)) return true;
+      /\b(?:hotels?|accommodation|restaurants?|excursions?|activities|transport|transfers?|taxi|cab|ride|itinerary)\b/.test(text)) return true;
   if (/\b(?:hotels?|accommodation|restaurants?|excursions?|activities|transport|transfers?|itinerary)\b/.test(text) &&
       /\b(?:please|actually|rather|instead)\b/.test(text)) return true;
   if (detectedFlow === pendingFlow) return false;
-  if (/\b(?:show|find|search|book|reserve|recommend|plan|switch to|instead|transfer|taxi)\b/.test(text)) return true;
+  if (/\b(?:show|find|search|book|reserve|recommend|plan|switch to|instead|transfer|taxi|cab|ride)\b/.test(text)) return true;
   return false;
 }
 
@@ -371,7 +387,7 @@ function detectDeterministicIntent(
     };
   }
 
-  if (/\b(transport|transfer|pickup|pick up|drop off|drop-off|taxi|car|vehicle|driver|airport)\b/.test(normalized)) {
+  if (/\b(transport|transfer|pickup|pick up|drop off|drop-off|taxi|cabs?|rides?|car|vehicle|driver|airport)\b/.test(normalized)) {
     return {
       intent: 'logistics_request',
       targetFlow: 'logistics',
